@@ -8,24 +8,34 @@ public enum LiveDiagnostics {
     private static let queue = DispatchQueue(label: "com.simplelive.diagnostics", qos: .utility)
     private static let run = UUID().uuidString
     private static let writer = DiagnosticWriter(directory: directory)
-    // Accessed only on queue. Opt in for each installation; never log before settings load.
+    private static let stateLock = NSLock()
+    // Opt in for each installation; never log before settings load.
     private static var enabled = false
 
+    private static var isEnabled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return enabled
+    }
+
     public static func setEnabled(_ value: Bool) {
-        queue.sync {
-            enabled = value && ProcessInfo.processInfo.environment["SIMPLELIVE_DISABLE_DIAGNOSTICS"] != "1"
-        }
+        let next = value && ProcessInfo.processInfo.environment["SIMPLELIVE_DISABLE_DIAGNOSTICS"] != "1"
+        stateLock.lock()
+        enabled = next
+        stateLock.unlock()
     }
 
     public static func clear() throws {
         try queue.sync { try writer.clear() }
     }
 
-    public static func record(_ event: String, roomID: String? = nil, fields: [String: String] = [:]) {
+    public static func record(_ event: String, roomID: String? = nil, fields: @autoclosure () -> [String: String] = [:]) {
+        guard isEnabled else { return }
         let timestamp = Date()
+        let capturedFields = fields()
         queue.async {
-            guard enabled else { return }
-            var entry = fields.mapValues { redact($0) }
+            guard isEnabled else { return }
+            var entry = capturedFields.mapValues { redact($0) }
             entry["event"] = redact(event)
             entry["time"] = timestamp.ISO8601Format()
             entry["run"] = run
@@ -37,8 +47,10 @@ public enum LiveDiagnostics {
 
     public static func flush() { queue.sync {} }
 
-    private static let urlRegex = try! NSRegularExpression(pattern: #"(?i)https?://[^\s\"<>]+"#)
-    private static let secretRegex = try! NSRegularExpression(pattern: #"(?i)(sign|wsAuth|token|cookie|authorization|did|tt)\s*[=:]\s*[^\s&,;]+"#)
+    private static let urlRegex = try! NSRegularExpression(pattern: #"(?i)(?:https?|wss?|rtmps?|file)://[^\s\"<>]+"#)
+    private static let cookieRegex = try! NSRegularExpression(pattern: #"(?i)(cookie)\s*[:=]\s*[^\r\n\"<>]+"#)
+    private static let bearerRegex = try! NSRegularExpression(pattern: #"(?i)(authorization\"?\s*[:=]\s*\"?(?:bearer|basic)\s+)[^\s\"&,;<>]+"#)
+    private static let secretRegex = try! NSRegularExpression(pattern: #"(?i)(\"?(?:sign|wsAuth|wsSecret|txSecret|token|authorization|did|tt)\"?\s*[=:]\s*\"?)[^\s\"&,;<>}]+"#)
     private static let pathRegex = try! NSRegularExpression(pattern: #"/(?:Users|home)/[^\s\"<>]+"#)
 
     static func redact(_ value: String) -> String {
@@ -46,7 +58,9 @@ public enum LiveDiagnostics {
         var text = clipped
         let fullRange = { NSRange(text.startIndex..<text.endIndex, in: text) }
         text = urlRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "[URL]")
-        text = secretRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "$1=[redacted]")
+        text = cookieRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "$1=[redacted]")
+        text = bearerRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "$1[redacted]")
+        text = secretRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "$1[redacted]")
         text = pathRegex.stringByReplacingMatches(in: text, range: fullRange(), withTemplate: "[LOCAL_PATH]")
         return String(text.prefix(1024))
     }
@@ -98,7 +112,9 @@ final class DiagnosticWriter {
                 bytes = 0
             }
             if !manager.fileExists(atPath: file(0).path) {
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true)
                 manager.createFile(atPath: file(0).path, contents: nil, attributes: [.posixPermissions: 0o600])
+                bytes = 0
             }
             let handle = try FileHandle(forWritingTo: file(0))
             defer { try? handle.close() }
@@ -106,7 +122,8 @@ final class DiagnosticWriter {
             try handle.write(contentsOf: data)
             bytes += data.count
         } catch {
-            // Diagnostics must never interrupt playback (e.g. disk full).
+            // 文件夹可能被用户从访达移走：下次重试重新初始化，但不中断播放。
+            initialized = false
         }
     }
 }

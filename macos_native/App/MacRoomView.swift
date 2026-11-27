@@ -175,7 +175,7 @@ final class MacRoomSession {
             guard let self, self.isCurrent(token) else { return }
             self.isWorking = false
             guard changed, self.player.isActive, let url = store.currentStreamURL else { return }
-            store.danmakuNotice = "网络较差，已自动切换到\(name)"
+            store.showTransientNotice("网络较差，已自动切换到\(name)")
             self.player.start(url: url, headers: store.playURL?.headers)
         }
     }
@@ -259,6 +259,8 @@ struct MacRoomView: View {
     @State private var controlsVisible = true
     @State private var hideTask: Task<Void, Never>?
     @State private var showingDanmakuSettings = false
+    @State private var hoveringControls = false
+    @State private var isFullscreen = false
     @State private var followChat = true
     @State private var window: NSWindow?
     @Environment(AppSettings.self) private var settings
@@ -302,10 +304,12 @@ struct MacRoomView: View {
         }
         .background { shortcuts }
         .background(WindowReader { resolved in
+            guard let resolved else { return }
             window = resolved
             session.window = resolved
-            resolved?.isReleasedWhenClosed = false
-            session.windowOccluded = resolved.map { !$0.occlusionState.contains(.visible) } ?? false
+            resolved.isReleasedWhenClosed = false
+            isFullscreen = resolved.styleMask.contains(.fullScreen)
+            session.windowOccluded = !resolved.occlusionState.contains(.visible)
             session.pip.onRequestRestore = { [weak resolved] in
                 resolved?.deminiaturize(nil)
                 resolved?.makeKeyAndOrderFront(nil)
@@ -318,6 +322,12 @@ struct MacRoomView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { notification in
             guard let changed = notification.object as? NSWindow, changed === window else { return }
             session.windowOccluded = !changed.occlusionState.contains(.visible)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            if let target = notification.object as? NSWindow, target === window { isFullscreen = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            if let target = notification.object as? NSWindow, target === window { isFullscreen = false }
         }
         // 外部链接统一交给主窗口处理
         .onOpenURL { MacExternalLinks.deliver($0) }
@@ -348,14 +358,17 @@ struct MacRoomView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if controlsVisible || showingDanmakuSettings || session.player.state != .playing {
+            if controlsVisible || showingDanmakuSettings || hoveringControls || session.player.state != .playing {
                 VStack(spacing: 10) {
                     HStack {
                         Spacer()
                         if settings.showResolutionBadge, let size = session.player.videoSize {
                             Text("\(Int(size.width).description) × \(Int(size.height).description)")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.65))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.45), in: .capsule)
                         }
                     }.padding(.horizontal, 8)
                     controls
@@ -374,6 +387,7 @@ struct MacRoomView: View {
             case .active: revealControls()
             case .ended:
                 hideTask?.cancel()
+                guard !hoveringControls, !showingDanmakuSettings else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { controlsVisible = false }
             }
         }
@@ -388,7 +402,7 @@ struct MacRoomView: View {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled, session.player.state == .playing, !showingDanmakuSettings else { return }
+            guard !Task.isCancelled, session.player.state == .playing, !showingDanmakuSettings, !hoveringControls else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { controlsVisible = false }
             if window?.styleMask.contains(.fullScreen) == true { NSCursor.setHiddenUntilMouseMoves(true) }
         }
@@ -417,29 +431,41 @@ struct MacRoomView: View {
             if session.isWorking { statusCard("正在加载直播间…", loading: true) }
             else if case .failed(let reason) = session.store.phase { statusCard(reason, loading: false) }
             else if session.store.detail?.isLiving == false {
-                statusCard(session.store.detail?.isRecord == true ? "当前为轮播内容" : "主播未开播", loading: false)
+                statusCard(session.store.detail?.isRecord == true ? "当前为轮播内容" : "主播未开播", loading: false, showReplay: true)
             } else if let notice = session.store.danmakuNotice, session.store.currentStreamURL == nil {
                 statusCard(notice, loading: false)
             } else {
                 Button { session.play() } label: {
                     Image(systemName: "play.fill").font(.system(size: 24)).frame(width: 72, height: 72)
                 }.buttonStyle(.plain).foregroundStyle(.white)
-                    .glassEffect(.regular.interactive(), in: .circle).environment(\.colorScheme, .dark).help("播放")
+                    .glassEffect(.regular.interactive(), in: .circle).environment(\.colorScheme, .dark)
+                    .help("播放").accessibilityLabel("播放")
             }
         }
     }
 
-    private func statusCard(_ text: String, loading: Bool) -> some View {
+    private func statusCard(_ text: String, loading: Bool, showReplay: Bool = false) -> some View {
         VStack(spacing: 18) {
             if loading { ProgressView().controlSize(.large) }
-            else { Image(systemName: "play.tv").font(.system(size: 32, weight: .light)).foregroundStyle(.secondary) }
+            else { Image(systemName: showReplay ? "moon.zzz" : "play.tv").font(.system(size: 32, weight: .light)).foregroundStyle(.secondary) }
             Text(text).font(.system(size: 13, weight: .medium)).multilineTextAlignment(.center).textSelection(.enabled)
             if !loading {
-                Button("重新加载直播间") { session.retry() }.buttonStyle(.glassProminent).tint(Theme.accent)
+                HStack(spacing: 10) {
+                    Button("重新加载直播间") { session.retry() }.buttonStyle(.glassProminent).tint(Theme.accent)
+                    if showReplay {
+                        Button("看录像") {
+                            openWindow(id: "replay", value: ReplayRoute(roomID: session.store.detail?.roomID ?? roomID))
+                        }
+                        .buttonStyle(.glass)
+                    }
+                }
             }
         }.padding(28).frame(maxWidth: 340)
             .glassEffect(.regular, in: .rect(cornerRadius: 24))
             .environment(\.colorScheme, .dark)
+            .contentShape(.rect)
+            .onTapGesture(count: 2) {}
+            .onTapGesture {}
             .padding(.horizontal, 20)
     }
 
@@ -452,6 +478,10 @@ struct MacRoomView: View {
         .glassEffect(.regular, in: .capsule)
         .environment(\.colorScheme, .dark)
         .contentShape(.capsule)
+        .onHover { hovering in
+            hoveringControls = hovering
+            if hovering { hideTask?.cancel() } else { revealControls() }
+        }
         .onTapGesture(count: 2) {}  // 双击控制条空白处不切换全屏
     }
 
@@ -460,19 +490,32 @@ struct MacRoomView: View {
             Button { session.togglePlayback() } label: {
                 Image(systemName: session.player.isActive || session.isWorking ? "pause.fill" : "play.fill")
                     .frame(width: 18)
-            }.help("播放 / 停止（空格）")
+            }
+            .help("播放 / 停止（空格）")
+            .accessibilityLabel(session.player.isActive || session.isWorking ? "停止播放" : "开始播放")
             Button { session.player.isMuted.toggle() } label: {
                 Image(systemName: session.player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-            }.help("静音（M）")
+            }
+            .help("静音（M）")
+            .accessibilityLabel(session.player.isMuted ? "取消静音" : "静音")
             if expanded {
-                Slider(value: Binding(get: { session.player.volume }, set: { session.player.volume = $0; session.player.isMuted = false }), in: 0...1)
+                Slider(value: Binding(
+                    get: { session.player.isMuted ? 0 : session.player.volume },
+                    set: { session.player.volume = $0; session.player.isMuted = $0 <= 0.001 }
+                ), in: 0...1)
                     .frame(width: 66).tint(.white).accessibilityLabel("播放器音量")
                     .padding(.leading, 4)
             }
             Spacer(minLength: 12)
             Menu {
                 ForEach(Array(session.store.qualities.enumerated()), id: \.offset) { index, quality in
-                    Button(quality.quality) { session.chooseQuality(index) }
+                    Button { session.chooseQuality(index) } label: {
+                        if index == session.store.selectedQualityIndex {
+                            Label(quality.quality, systemImage: "checkmark")
+                        } else {
+                            Text(quality.quality)
+                        }
+                    }
                 }
             } label: {
                 Text(session.store.qualities.indices.contains(session.store.selectedQualityIndex)
@@ -481,20 +524,41 @@ struct MacRoomView: View {
             }.menuStyle(.borderlessButton).fixedSize()
                 .disabled(session.isWorking || session.store.qualities.isEmpty)
                 .padding(.horizontal, 6)
-            if expanded {
-                Button("线路 \(session.store.lineCount == 0 ? 0 : session.store.currentLineIndex + 1)") { session.switchLine() }
-                    .font(.system(size: 11, weight: .medium)).disabled(session.store.lineCount < 2 || session.isWorking)
+            if expanded, session.store.lineCount >= 2 {
+                Button("线路 \(session.store.currentLineIndex + 1)") { session.switchLine() }
+                    .font(.system(size: 11, weight: .medium)).disabled(session.isWorking)
             }
             PlayerDanmakuControl(isVisible: Binding(get: { session.store.isDanmakuVisible },
                                                     set: { session.store.isDanmakuVisible = $0 }),
-                                 onPresentationChange: { showingDanmakuSettings = $0 })
+                                 onPresentationChange: { shown in
+                                     showingDanmakuSettings = shown
+                                     if shown { hideTask?.cancel() } else { revealControls() }
+                                 })
             if PiPController.isSupported {
                 Button { session.pip.toggle() } label: { Image(systemName: session.pipActive ? "pip.exit" : "pip.enter") }
-                    .help("画中画").disabled(!session.pipActive && !session.player.isActive)
+                    .help("画中画")
+                    .accessibilityLabel(session.pipActive ? "退出画中画" : "画中画")
+                    .disabled(!session.pipActive && !session.player.isActive)
             }
+            Button { window?.toggleFullScreen(nil) } label: {
+                Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .help(isFullscreen ? "退出全屏（⌃⌘F）" : "全屏（⌃⌘F）")
+            .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏")
             Menu {
                 Button("重新加载直播间") { session.retry() }
                 Button("切换播放线路") { session.switchLine() }.disabled(session.store.lineCount < 2 || session.isWorking)
+                if !expanded {
+                    Divider()
+                    Menu("音量") {
+                        ForEach([1.0, 0.75, 0.5, 0.25, 0.0], id: \.self) { level in
+                            Button("\(Int(level * 100))%") {
+                                session.player.volume = level
+                                session.player.isMuted = level <= 0.001
+                            }
+                        }
+                    }
+                }
                 Divider()
                 Button("记录当前播放状态") { session.snapshot(event: "user.mark") }
                 Button("打开播放日志", action: MacDiagnostics.reveal)
@@ -502,6 +566,7 @@ struct MacRoomView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .padding(.horizontal, 6)
                 .help("更多")
+                .accessibilityLabel("更多操作")
         }.buttonStyle(MacPlayerButtonStyle()).font(.system(size: 13)).foregroundStyle(.white).tint(.white)
     }
 
@@ -523,32 +588,43 @@ struct MacRoomView: View {
         .macPanel()
     }
 
-    /// 主播、热度与关注放在同一行——与 iOS 播放页的信息行一致。
+    /// 主播、热度与关注放在同一行——与 iOS 播放页的信息行一致。全屏时补充显示直播标题。
     private var roomInfo: some View {
-        HStack(spacing: 10) {
-            AvatarImage(url: session.store.detail?.userAvatar ?? "", name: session.store.detail?.userName ?? "斗",
-                        size: 36, live: session.store.detail?.isLiving == true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(session.store.detail?.userName ?? "直播间 \(roomID)")
-                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                HStack(spacing: 8) {
-                    if let online = session.store.detail?.online, online > 0 {
-                        Label(Theme.formatHot(online), systemImage: "flame")
+        VStack(alignment: .leading, spacing: 8) {
+            if isFullscreen, let title = session.store.detail?.title, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(2)
+            }
+            HStack(spacing: 10) {
+                AvatarImage(url: session.store.detail?.userAvatar ?? "", name: session.store.detail?.userName ?? "斗",
+                            size: 36, live: session.store.detail?.isLiving == true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.store.detail?.userName ?? "直播间 \(roomID)")
+                        .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    HStack(spacing: 8) {
+                        if let online = session.store.detail?.online, online > 0 {
+                            Label(Theme.formatHot(online), systemImage: "flame")
+                        }
+                        if session.store.detail?.liveDuration != nil {
+                            TimelineView(.periodic(from: .now, by: 60)) { _ in
+                                if let duration = session.store.detail?.liveDuration {
+                                    Label(Theme.formatDuration(duration), systemImage: "clock")
+                                }
+                            }
+                        }
+                        if session.store.detail == nil { Text(roomID) }
                     }
-                    if let duration = session.store.detail?.liveDuration {
-                        Label(Theme.formatDuration(duration), systemImage: "clock")
-                    }
-                    if session.store.detail == nil { Text(roomID) }
+                    .labelStyle(CompactLabelStyle()).monospacedDigit()
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
-                .labelStyle(CompactLabelStyle()).monospacedDigit()
-                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 6)
+                FollowButton(isFollowed: followed) {
+                    if let detail = session.store.detail { library.toggleFollow(detail: detail) }
+                }
+                .controlSize(.small)
+                .disabled(session.store.detail == nil)
             }
-            Spacer(minLength: 6)
-            FollowButton(isFollowed: followed) {
-                if let detail = session.store.detail { library.toggleFollow(detail: detail) }
-            }
-            .controlSize(.small)
-            .disabled(session.store.detail == nil)
         }
     }
 }
@@ -575,6 +651,7 @@ struct WindowReader: NSViewRepresentable {
 private struct MacDanmakuList: View {
     let store: RoomStore
     let followChat: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -588,7 +665,7 @@ private struct MacDanmakuList: View {
                     ForEach(store.messages) { message in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(message.userName).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                            Text(message.message).font(.system(size: 13)).foregroundStyle(message.color.macListForeground)
+                            Text(message.message).font(.system(size: 13)).foregroundStyle(message.color.listForeground(for: colorScheme))
                                 .lineSpacing(2).textSelection(.enabled)
                         }.id(message.id).frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -596,6 +673,9 @@ private struct MacDanmakuList: View {
             }.scrollIndicators(.hidden)
                 .onChange(of: store.messages.last?.id) { _, id in
                     if followChat, let id { proxy.scrollTo(id, anchor: .bottom) }
+                }
+                .onChange(of: followChat) { _, following in
+                    if following, let id = store.messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                 }
         }
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SimpleLiveKit
 import SwiftUI
 
@@ -27,13 +28,25 @@ struct MacLibraryView: View {
     @State private var categoryFilter = ""
     @State private var query = ""
     @State private var linkError: String?
+    @State private var showClearHistoryConfirm = false
     @FocusState private var searchFocused: Bool
+    @Environment(AppSettings.self) private var settings
     @Environment(LibraryStore.self) private var library
     @Environment(FollowTransferController.self) private var followTransfer
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var section: LibrarySection { selection ?? .recommend }
+
+    private var isRefreshingSection: Bool {
+        switch section {
+        case .recommend: recommend.phase == .loading
+        case .categories: categories.phase == .loading
+        case .follows: library.isRefreshingFollows
+        case .search: search.phase == .loading
+        case .history: false
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -48,16 +61,32 @@ struct MacLibraryView: View {
                         .padding(.top, 24)
                         .padding(.bottom, 32)
                 }
+                .id(section)
                 .navigationTitle(section.rawValue)
                 .navigationDestination(for: LiveSubCategory.self) { category in
-                    MacCategoryRooms(category: category, open: openRoom)
+                    MacCategoryRooms(category: category, open: openRoom, openReplays: openReplays)
                 }
                 .toolbar {
                     if section == .recommend || section == .categories || section == .follows || section == .search {
                         ToolbarItem(placement: .primaryAction) {
-                            Button(action: refresh) { Label("刷新", systemImage: "arrow.clockwise") }
-                                .keyboardShortcut("r", modifiers: .command)
-                                .help("刷新（⌘R）")
+                            Button(action: refresh) {
+                                if isRefreshingSection {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("刷新", systemImage: "arrow.clockwise")
+                                }
+                            }
+                            .disabled(isRefreshingSection)
+                            .keyboardShortcut("r", modifiers: .command)
+                            .help("刷新（⌘R）")
+                        }
+                    }
+                    if section == .history, !library.history.isEmpty {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button(role: .destructive) { showClearHistoryConfirm = true } label: {
+                                Label("清空历史", systemImage: "trash")
+                            }
+                            .help("清空观看历史")
                         }
                     }
                 }
@@ -66,6 +95,12 @@ struct MacLibraryView: View {
         .searchable(text: $query, placement: .toolbar, prompt: "搜索主播、房间号或粘贴链接")
         .searchFocused($searchFocused)
         .onSubmit(of: .search, submit)
+        .onChange(of: query) { _, value in
+            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !search.keyword.isEmpty {
+                search.keyword = ""
+                search.search()
+            }
+        }
         .onChange(of: selection) { _, value in
             detailPath = NavigationPath()
             if value == .search { searchFocused = true }
@@ -78,8 +113,16 @@ struct MacLibraryView: View {
         .alert("打开直播间失败", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
             Button("好") { linkError = nil }
         } message: { Text(linkError ?? "") }
+        .confirmationDialog("清空列表中的直播观看历史？", isPresented: $showClearHistoryConfirm) {
+            Button("清空", role: .destructive) { try? library.clearHistory() }
+            Button("取消", role: .cancel) {}
+        }
         .background {
-            Button("") { searchFocused = true }.keyboardShortcut("f", modifiers: .command).hidden()
+            Button("") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -106,16 +149,19 @@ struct MacLibraryView: View {
                 SettingsLink {
                     Label("设置", systemImage: "gearshape")
                         .padding(.horizontal, 8).padding(.vertical, 6)
-                        .contentShape(.rect)
+                        .macHoverFill(radius: 8)
                 }
                 .help("设置（⌘,）")
                 Spacer()
-                Button(action: MacDiagnostics.reveal) {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .frame(width: 28, height: 28).contentShape(.rect)
+                if settings.diagnosticsEnabled {
+                    Button(action: MacDiagnostics.reveal) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .frame(width: 28, height: 28)
+                            .macHoverFill(radius: 8)
+                    }
+                    .help("打开播放日志")
+                    .accessibilityLabel("打开播放日志")
                 }
-                .help("打开播放日志")
-                .accessibilityLabel("打开播放日志")
             }
             .buttonStyle(.plain)
             .font(.system(size: 12))
@@ -130,7 +176,8 @@ struct MacLibraryView: View {
     @ViewBuilder private var content: some View {
         switch section {
         case .recommend:
-            MacRoomGrid(rooms: recommend.rooms, phase: recommend.phase, open: openRoom,
+            MacRoomGrid(rooms: recommend.rooms, phase: recommend.phase, isLoadingMore: recommend.isLoadingMore,
+                        open: openRoom, openReplays: openReplays,
                         retry: { Task { await recommend.refresh() } },
                         loadMore: { await recommend.loadMoreIfNeeded(currentItem: $0) })
                 .task { if recommend.rooms.isEmpty { await recommend.refresh() } else { await recommend.refreshIfStale() } }
@@ -150,18 +197,27 @@ struct MacLibraryView: View {
 
     private var categoryContent: some View {
         VStack(alignment: .leading, spacing: 24) {
-            HStack(spacing: 16) {
-                ChipBar(items: categories.categories.map { ChipItem(id: $0.id, title: $0.name) }, selection: $categoryGroup)
-                Spacer(minLength: 0)
-                HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.tertiary)
-                    TextField("筛选\(categories.categories.first { $0.id == categoryGroup }?.name ?? "分类")", text: $categoryFilter)
-                        .textFieldStyle(.plain)
+            if !categories.categories.isEmpty {
+                HStack(spacing: 16) {
+                    ChipBar(items: categories.categories.map { ChipItem(id: $0.id, title: $0.name) }, selection: $categoryGroup)
+                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.tertiary)
+                        TextField("筛选\(categories.categories.first { $0.id == categoryGroup }?.name ?? "分类")", text: $categoryFilter)
+                            .textFieldStyle(.plain)
+                        if !categoryFilter.isEmpty {
+                            Button { categoryFilter = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除筛选")
+                        }
+                    }
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .frame(width: 180, height: 28)
+                    .background(Theme.softFill, in: .capsule)
                 }
-                .font(.system(size: 12))
-                .padding(.horizontal, 10)
-                .frame(width: 170, height: 28)
-                .background(Theme.softFill, in: .capsule)
             }
             PhaseStateView(phase: categories.phase, isEmpty: categories.categories.isEmpty, emptyText: "暂无分类") {
                 Task { await categories.load() }
@@ -180,6 +236,12 @@ struct MacLibraryView: View {
             await categories.load()
             if categoryGroup == nil { categoryGroup = categories.categories.first?.id }
         }
+        .onChange(of: categories.categories.first?.id) { _, first in
+            if categoryGroup == nil { categoryGroup = first }
+        }
+        .onChange(of: categoryGroup) { _, _ in
+            categoryFilter = ""
+        }
     }
 
     private var visibleCategories: [LiveSubCategory] {
@@ -192,14 +254,13 @@ struct MacLibraryView: View {
         let groups = library.followGroups()
         let liveFollows = groups.live
         let loopingFollows = groups.looping
-        // 查询失败或尚未刷新的不算“未开播”
-        let offlineFollows = groups.rest.filter { library.followStatus($0.roomID) == .offline }
-        let unknownFollows = groups.rest.filter { library.followStatus($0.roomID) != .offline }
+        let offlineFollows = groups.offline
+        let unknownFollows = groups.unknown
         return VStack(alignment: .leading, spacing: 28) {
             if library.follows.isEmpty {
                 MacEmptyState(symbol: "heart", title: "还没有关注的主播",
                               detail: "在直播间点主播旁的“关注”，下次就能在这里找到")
-                FollowTransferActions().buttonStyle(.glass).frame(maxWidth: .infinity)
+                FollowTransferActions().buttonStyle(.bordered).frame(maxWidth: .infinity)
             } else {
                 if !liveFollows.isEmpty {
                     followGroup("正在直播 · \(liveFollows.count)", liveFollows, pulses: true)
@@ -218,7 +279,7 @@ struct MacLibraryView: View {
                     Text("通过隔空投送，把关注合并到另一台设备。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                     Spacer()
-                    FollowTransferActions().buttonStyle(.glass).controlSize(.small)
+                    FollowTransferActions().buttonStyle(.bordered).controlSize(.small)
                 }
                 .padding(.top, 8)
             }
@@ -263,6 +324,10 @@ struct MacLibraryView: View {
                                     watchedAt: item.watchedAt) { openRoom(item.roomID) }
                             .contextMenu {
                                 Button("查看录像") { openReplays(item.roomID) }
+                                Button("复制房间号") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(item.roomID, forType: .string)
+                                }
                                 Divider()
                                 Button("删除记录", role: .destructive) {
                                     if let index = library.history.firstIndex(where: { $0.roomID == item.roomID }) {
@@ -292,7 +357,8 @@ struct MacLibraryView: View {
                     .onChange(of: search.scope) { _, _ in search.search() }
                 }
                 if search.scope == .rooms {
-                    MacRoomGrid(rooms: search.rooms, phase: search.phase, open: openRoom,
+                    MacRoomGrid(rooms: search.rooms, phase: search.phase, isLoadingMore: search.isLoadingMore,
+                                open: openRoom, openReplays: openReplays,
                                 retry: { search.search() },
                                 loadMore: { await search.loadMoreIfNeeded(currentRoom: $0) })
                 } else {
@@ -306,9 +372,9 @@ struct MacLibraryView: View {
                             .task { await search.loadMoreIfNeeded(currentAnchor: anchor) }
                         }
                     }
-                }
-                if search.isLoadingMore {
-                    ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 8)
+                    if search.isLoadingMore {
+                        ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 8)
+                    }
                 }
             }
         }
@@ -331,7 +397,11 @@ struct MacLibraryView: View {
             query = ""
             return
         }
-        if let id = MacRoomLink.roomID(query) { openRoom(id); return }
+        if let id = MacRoomLink.roomID(query) {
+            openRoom(id)
+            query = ""
+            return
+        }
         search.keyword = query
         selection = .search
         search.search()
@@ -356,13 +426,16 @@ struct MacLibraryView: View {
 private struct MacCategoryRooms: View {
     @State private var store: CategoryRoomsStore
     let open: (String) -> Void
-    init(category: LiveSubCategory, open: @escaping (String) -> Void) {
+    let openReplays: (String) -> Void
+    init(category: LiveSubCategory, open: @escaping (String) -> Void, openReplays: @escaping (String) -> Void) {
         _store = State(initialValue: CategoryRoomsStore(category: category))
         self.open = open
+        self.openReplays = openReplays
     }
     var body: some View {
         ScrollView {
-            MacRoomGrid(rooms: store.rooms, phase: store.phase, open: open,
+            MacRoomGrid(rooms: store.rooms, phase: store.phase, isLoadingMore: store.isLoadingMore,
+                        open: open, openReplays: openReplays,
                         retry: { Task { await store.refresh() } },
                         loadMore: { await store.loadMoreIfNeeded(currentItem: $0) })
                 .padding(.horizontal, 28).padding(.top, 24).padding(.bottom, 32)
@@ -370,9 +443,13 @@ private struct MacCategoryRooms: View {
         .navigationTitle(store.category.name)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { Task { await store.refresh() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                    .keyboardShortcut("r", modifiers: .command)
-                    .help("刷新（⌘R）")
+                Button { Task { await store.refresh() } } label: {
+                    if store.phase == .loading { ProgressView().controlSize(.small) }
+                    else { Label("刷新", systemImage: "arrow.clockwise") }
+                }
+                .disabled(store.phase == .loading)
+                .keyboardShortcut("r", modifiers: .command)
+                .help("刷新（⌘R）")
             }
         }
         .task { await store.refresh() }

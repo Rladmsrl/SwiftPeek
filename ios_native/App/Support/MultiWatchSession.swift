@@ -309,10 +309,10 @@ final class MultiWatchSession<Player: MobilePlaybackEngine> {
         for room in rooms {
             room.playback.store.setDanmakuDeliveryLimit(danmakuMode == .all ? 3 : nil)
             let pipDanmaku = room.id == pipID && danmakuMode != .off
-                && room.playback.store.isDanmakuVisible && settings?.data.pictureInPictureDanmaku == true
+                && room.playback.store.isDanmakuVisible && settings?.pictureInPictureDanmaku == true
             room.playback.store.setDanmakuDeliveryEnabled(showsDanmaku(for: room) || pipDanmaku)
             let audio = !muted && room.id == audibleID
-            let backgroundAllowed = room.id == pipID || (audio && settings?.data.backgroundAudio == true)
+            let backgroundAllowed = room.id == pipID || (audio && settings?.backgroundAudio == true)
             let hidden = focused && room.id != selectedID && !audio
             room.playback.setBackgroundAudio(backgroundAllowed)
             room.playback.setPictureInPictureActive(room.id == pipID)
@@ -347,7 +347,7 @@ final class MultiWatchSession<Player: MobilePlaybackEngine> {
             playback.store.danmakuVisibilityOverride = returning.danmakuVisibilityOverride
             playback.store.setDanmakuDeliveryLimit(returning.danmakuMessagesPerSecond)
             playback.store.setDanmakuDeliveryEnabled(true)
-            playback.setBackgroundAudio(settings?.data.backgroundAudio ?? false)
+            playback.setBackgroundAudio(settings?.backgroundAudio ?? false)
             playback.setPictureInPictureActive(false)
             playback.setSceneBackgrounded(wasBackgrounded)
             playback.setSuspended(false)

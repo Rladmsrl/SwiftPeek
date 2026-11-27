@@ -37,6 +37,7 @@ final class PiPLiveFrameSource: @unchecked Sendable {
     private let decodeLock = NSLock()
     private let frameLock = NSLock()
     private let processingLock = NSLock()
+    private let teardownQueue = DispatchQueue(label: "com.simplelive.pip.vt.teardown", qos: .utility)
     private var enabled = false
     private var streamGeneration: UInt64 = 0
     private var session: VTDecompressionSession?
@@ -69,10 +70,11 @@ final class PiPLiveFrameSource: @unchecked Sendable {
 
     func setEnabled(_ enabled: Bool) {
         decodeLock.lock()
-        defer { decodeLock.unlock() }
-        guard self.enabled != enabled else { return }
+        guard self.enabled != enabled else { decodeLock.unlock(); return }
         self.enabled = enabled
-        resetDecoder()
+        let oldSession = detachDecoderLocked()
+        decodeLock.unlock()
+        invalidateAsync(oldSession)
     }
 
     var revision: Int {
@@ -85,14 +87,14 @@ final class PiPLiveFrameSource: @unchecked Sendable {
     /// Invalidate explicitly; timestamp heuristics cannot identify every restart.
     func reset(streamGeneration: UInt64) {
         decodeLock.lock()
-        defer { decodeLock.unlock() }
         self.streamGeneration = streamGeneration
-        resetDecoder()
+        let oldSession = detachDecoderLocked()
+        decodeLock.unlock()
+        invalidateAsync(oldSession)
     }
 
-    private func resetDecoder() {
-        // Decoder callbacks never acquire decodeLock; invalidate before clearing output state.
-        if let session { VTDecompressionSessionInvalidate(session) }
+    private func detachDecoderLocked() -> VTDecompressionSession? {
+        let oldSession = session
         session = nil
         format = nil
         lastInput = .invalid
@@ -107,6 +109,14 @@ final class PiPLiveFrameSource: @unchecked Sendable {
         poolSize = .zero
         sourceSize = .zero
         processingLock.unlock()
+        return oldSession
+    }
+
+    private func invalidateAsync(_ oldSession: VTDecompressionSession?) {
+        guard let oldSession else { return }
+        teardownQueue.async {
+            VTDecompressionSessionInvalidate(oldSession)
+        }
     }
 
     private static func attachments(_ sample: CMSampleBuffer) -> (decodeOnly: Bool, sync: Bool) {
@@ -128,7 +138,8 @@ final class PiPLiveFrameSource: @unchecked Sendable {
         // otherwise every long overlap would look like a restart and wipe the lookahead.
         if format.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: newFormat) }) == true
             || (!decodeOnly && lastInput.isValid && pts.seconds < lastInput.seconds - 1) {
-            resetDecoder()
+            let oldSession = detachDecoderLocked()
+            invalidateAsync(oldSession)
         }
         if awaitingKeyframe {
             guard sync else {
@@ -266,21 +277,27 @@ final class PiPLiveFrameSource: @unchecked Sendable {
 
     func frame(at time: CMTime) -> CVPixelBuffer? {
         frameLock.lock()
-        defer { report(at: time); frameLock.unlock() }
-        guard time.isValid, let index = frames.lastIndex(where: { $0.0 <= time }) else {
+        let result: CVPixelBuffer?
+        if time.isValid, let index = frames.lastIndex(where: { $0.0 <= time }) {
+            result = frames[index].1
+            if index > 0 { frames.removeFirst(index) }
+        } else {
             frameMisses += 1
-            return nil
+            result = nil
         }
-        let result = frames[index].1
-        if index > 0 { frames.removeFirst(index) }
+        let statsFields = collectStatsLocked(at: time)
+        frameLock.unlock()
+        if let statsFields {
+            LiveDiagnostics.record("pip.live.stats", fields: statsFields)
+        }
         return result
     }
 
-    private func report(at time: CMTime) {
+    private func collectStatsLocked(at time: CMTime) -> [String: String]? {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - reportStart
-        guard elapsed >= 5 else { return }
-        LiveDiagnostics.record("pip.live.stats", fields: [
+        guard elapsed >= 5 else { return nil }
+        let fields: [String: String] = [
             "decodeInputFPS": String(format: "%.1f", Double(decodeInputs) / elapsed),
             "decodeOutputFPS": String(format: "%.1f", Double(decodeOutputs) / elapsed),
             "decodeFailures": String(decodeFailures), "decodeStatus": String(lastDecodeStatus),
@@ -289,11 +306,12 @@ final class PiPLiveFrameSource: @unchecked Sendable {
             "cachedFrames": String(frames.count),
             "oldestAheadMS": String(format: "%.1f", ((frames.first?.0.seconds ?? time.seconds) - time.seconds) * 1000),
             "newestAheadMS": String(format: "%.1f", ((frames.last?.0.seconds ?? time.seconds) - time.seconds) * 1000)
-        ])
+        ]
         reportStart = now
         decodeInputs = 0; decodeOutputs = 0; decodeFailures = 0
         lastDecodeStatus = noErr
         samplingDrops = 0; cacheEvictions = 0; frameMisses = 0; keyframeSkips = 0
+        return fields
     }
 
     deinit { if let session { VTDecompressionSessionInvalidate(session) } }

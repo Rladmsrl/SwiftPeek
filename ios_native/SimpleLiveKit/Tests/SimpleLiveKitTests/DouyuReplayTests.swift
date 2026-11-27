@@ -22,6 +22,9 @@ struct DouyuReplayTests {
         #expect(DouyuReplayService.parseLink("https://www.douyu.com/110") == nil)
         #expect(DouyuReplayService.parseLink("https://v.douyu.com/show/2V0J-MV10xa57") == nil)
         #expect(DouyuReplayService.parseLink("https://evil.com/show/2V0JMV10xa57RY5k") == nil)
+        #expect(DouyuReplayService.parseLink("https://v.douyu.com/show/2V0JMV10xa57RY5k?t=inf")?.start == nil)
+        #expect(DouyuReplayService.parseLink("https://v.douyu.com/show/2V0JMV10xa57RY5k?t=1e30")?.start == nil)
+        #expect(DouyuReplayService.parseLink("https://v.douyu.com/show/2V0JMV10xa57RY5k?t=nan")?.start == nil)
     }
 
     @Test("时长文本转秒")
@@ -123,7 +126,19 @@ struct DouyuReplayTests {
         #expect(batch.nextStart == 9000)
     }
 
-    @Test("弹幕末尾窗口不再续取")
+    @Test("页面标题含 content: 且 DATA.content 为 null 时仍能安全解析")
+    func parseDetailEdgeCases() throws {
+        let html = """
+        <script>window.$DATA={ROOM: {"vid":"2V0JMV10xa57RY5k","point_id":45589046,"author_name":"主播","name":"content: {\\"fake\\":1}","pic":"//example.com/c.jpg","duration":120},DATA:{content: null}}</script>
+        """
+        let detail = try DouyuReplayService.parseDetail(html: html)
+        #expect(detail.hashID == "2V0JMV10xa57RY5k")
+        #expect(detail.title == #"content: {"fake":1}"#)
+        #expect(detail.cover == "https://example.com/c.jpg")
+        #expect(detail.roomID.isEmpty)
+    }
+
+    @Test("弹幕末尾窗口不再续取，空白窗口继续续取")
     func parseDanmakuEnd() throws {
         let end = try json(#"{"count":1,"end_time":-1,"list":[{"mid":"z","tl":7190000,"ctt":"完","nn":"丁"}]}"#)
         #expect(DouyuReplayService.parseDanmaku(end, requestedStart: 7_100_000).nextStart == nil)
@@ -131,6 +146,9 @@ struct DouyuReplayTests {
         let stuck = try json(#"{"end_time":5000,"list":[{"mid":"y","tl":5000,"ctt":"卡","nn":"戊"}]}"#)
         #expect(DouyuReplayService.parseDanmaku(stuck, requestedStart: 5000).nextStart == nil)
         #expect(DouyuReplayService.parseDanmaku(try json(#"{"list":[]}"#), requestedStart: 0).nextStart == nil)
+        // 静默分段（list 为空但 end_time 前进）应继续向后拉取
+        let quiet = try json(#"{"end_time":60000,"list":[]}"#)
+        #expect(DouyuReplayService.parseDanmaku(quiet, requestedStart: 0).nextStart == 60000)
     }
 
     @Test("章节只保留与当前分段有交集的部分")

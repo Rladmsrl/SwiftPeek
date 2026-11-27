@@ -43,6 +43,9 @@ actor LiveTagBuffer {
     private var timelineOffsetMS: Int64 = 0
     private var virtualFirstMS: Int64?
     private var virtualLastMS: Int64?
+    /// 推流端重启回退后短时间内可能仍有旧时间轴的交错音频/视频 tag，避免拉爆虚拟时长。
+    private var preRebaseWatermark: UInt32?
+    private var postRebaseCount = 0
     private var ended = false
     private var error: Error?
     private var capacityLimited = false
@@ -59,6 +62,7 @@ actor LiveTagBuffer {
         try Task.checkCancellation()
         guard tag.type != .script else { return }
         if tag.type == .audio, case .metadata? = FLVAudioTag(payload: tag.payload)?.packet { return }
+        if tag.type == .video, let header = FLVVideoTag.Header(payload: tag.payload), header.isCommandFrame { return }
         guard tag.payload.count <= Self.maximumBytes else { throw LivePlayerError.network("直播分块过大") }
         if !started {
             if tag.type == .video {
@@ -130,13 +134,30 @@ actor LiveTagBuffer {
     private func push(_ tag: FLVTag) {
         var timelineMS: Int64?
         if isMedia(tag) {
-            if let last = lastTimestamp, Int64(tag.timestamp) < Int64(last) - 1000 {
-                // 推流端重启导致时间戳大幅回退：将新时间轴平移接到旧队尾之后，保持缓冲时长连续。
-                let anchor = virtualLastMS ?? Int64(last)
-                timelineOffsetMS = anchor - Int64(tag.timestamp)
-                lastTimestamp = tag.timestamp
+            if let last = lastTimestamp {
+                if preRebaseWatermark != nil, Int64(tag.timestamp) > Int64(last) + 60_000 {
+                    // 刚发生过时间轴重启回退：丢弃尾随的旧时间轴交错包，避免虚拟队尾暴涨锁死缓冲。
+                    return
+                }
+                if Int64(tag.timestamp) < Int64(last) - 1000 {
+                    // 推流端重启导致时间戳大幅回退：将新时间轴平移接到旧队尾之后，保持缓冲时长连续。
+                    let anchor = virtualLastMS ?? Int64(last)
+                    timelineOffsetMS = anchor - Int64(tag.timestamp)
+                    preRebaseWatermark = last
+                    postRebaseCount = 0
+                    lastTimestamp = tag.timestamp
+                } else {
+                    lastTimestamp = max(last, tag.timestamp)
+                    if preRebaseWatermark != nil {
+                        postRebaseCount += 1
+                        if postRebaseCount >= 20 {
+                            preRebaseWatermark = nil
+                            postRebaseCount = 0
+                        }
+                    }
+                }
             } else {
-                lastTimestamp = lastTimestamp.map { max($0, tag.timestamp) } ?? tag.timestamp
+                lastTimestamp = tag.timestamp
             }
             let virtual = timelineOffsetMS + Int64(tag.timestamp)
             timelineMS = virtual
@@ -183,6 +204,8 @@ actor LiveTagBuffer {
             virtualFirstMS = nil
             virtualLastMS = nil
             timelineOffsetMS = 0
+            preRebaseWatermark = nil
+            postRebaseCount = 0
         }
         if spaceWaiter != nil, !isFull(adding: pendingBytes),
            seconds <= Self.maximumSeconds - Self.refillMargin || cursor == queue.count {
@@ -216,6 +239,8 @@ actor LiveTagBuffer {
             virtualFirstMS = nil
             virtualLastMS = nil
             timelineOffsetMS = 0
+            preRebaseWatermark = nil
+            postRebaseCount = 0
         }
         if spaceWaiter != nil, !isFull(adding: pendingBytes),
            seconds <= Self.maximumSeconds - Self.refillMargin || cursor == queue.count {
@@ -282,6 +307,7 @@ final class BufferedLiveSource: @unchecked Sendable {
                             // Validate replacement codec configuration before retiring the old source.
                             // Only the two header bytes are read per frame; the body is copied once, by the player.
                             if tag.type == .video, let header = FLVVideoTag.Header(payload: tag.payload) {
+                                if header.isCommandFrame { continue }
                                 guard header.isAVC else { throw LivePlayerError.unsupportedCodec }
                                 if header.isSequenceHeader {
                                     guard case .sequenceHeader(let record)? = FLVVideoTag(payload: tag.payload)?.packet,
@@ -318,19 +344,30 @@ actor LiveReplacementMailbox {
         case failed(String)
         case giveUp(String)
     }
-    private var result: Outcome?
+    private var result: (outcome: Outcome, token: UInt64)?
+    private var acceptedToken: UInt64 = 0
     private var closed = false
-    func put(_ value: Outcome) {
-        guard !closed else {
+    func put(_ value: Outcome, token: UInt64 = 0) {
+        guard !closed, token >= acceptedToken else {
             if case .ready(let candidate) = value { candidate.source.cancel() }
             return
         }
-        result = value
+        if case .ready(let previous)? = result?.outcome {
+            previous.source.cancel()
+        }
+        result = (value, token)
     }
-    func take() -> Outcome? { defer { result = nil }; return result }
+    func invalidate(nextToken: UInt64) {
+        acceptedToken = max(acceptedToken, nextToken)
+        if let current = result, current.token < acceptedToken {
+            if case .ready(let candidate) = current.outcome { candidate.source.cancel() }
+            result = nil
+        }
+    }
+    func take() -> Outcome? { defer { result = nil }; return result?.outcome }
     func close() {
         closed = true
-        if case .ready(let candidate) = result { candidate.source.cancel() }
+        if case .ready(let candidate)? = result?.outcome { candidate.source.cancel() }
         result = nil
     }
 }

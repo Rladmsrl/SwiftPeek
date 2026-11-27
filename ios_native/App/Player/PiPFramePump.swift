@@ -31,6 +31,7 @@ final class PiPFramePump: @unchecked Sendable {
     private var lastEnqueuedFrame: CVPixelBuffer?
     private var lastOverlay: CGImage?
     private var lastRender: TimeInterval = -.infinity
+    private var lastRequest: TimeInterval = -.infinity
     private var reportStart: TimeInterval = 0
     private var enqueued = 0
     private var dropped = 0
@@ -65,6 +66,7 @@ final class PiPFramePump: @unchecked Sendable {
             self.lastEnqueuedFrame = nil
             self.lastOverlay = nil
             self.lastRender = -.infinity
+            self.lastRequest = -.infinity
             self.reportStart = CACurrentMediaTime()
             self.enqueued = 0
             self.dropped = 0
@@ -117,17 +119,17 @@ final class PiPFramePump: @unchecked Sendable {
         let now = CACurrentMediaTime()
         lock.lock()
         guard active, generation == token else { lock.unlock(); return }
-        // Request a fresh video frame on every 60 Hz tick. Only one UI request
-        // may be outstanding; never cap video acquisition to the text cadence.
-        let shouldRequest = !requestPending
+        // 暂停时降频到 10Hz 检查设置/拖动，避免在静态画面上以 60Hz 空唤醒主线程；
+        // 播放中保持 60Hz 采集视频帧，且同一时间最多挂起一次主线程请求。
+        let pausedThrottle = latest?.snapshot.isPaused == true && now - lastRequest < 0.1
+        let shouldRequest = !requestPending && !pausedThrottle
         if shouldRequest {
             requestPending = true
+            lastRequest = now
         }
-        lock.unlock()
-        if shouldRequest { requestInput(token) }
-        lock.lock()
         let input = latest
         lock.unlock()
+        if shouldRequest { requestInput(token) }
         guard let input else { return }
         // Pause freezes the timeline; still allow settings/seek updates at a modest cadence.
         if input.snapshot.isPaused, now - lastRender < 0.1 { return }
@@ -142,6 +144,8 @@ final class PiPFramePump: @unchecked Sendable {
                         || input.snapshot.frameRevision != previous.snapshot.frameRevision
                         || abs(input.mediaTime.seconds - expected) > 0.5 {
                         flush()
+                        lastEnqueuedFrame = nil
+                        lastOverlay = nil
                     }
                 }
                 if let timebase {
@@ -150,15 +154,20 @@ final class PiPFramePump: @unchecked Sendable {
                 }
                 lastInput = input
             }
+            // Text layout/rasterization never runs on the video queue. If that
+            // worker is busy, reuse its last compatible overlay over NEW video.
+            let overlay = danmakuRenderer.image(snapshot: input.snapshot,
+                size: PiPFrameCompositor.size(for: input.frame), at: now)
+            // 视频帧与弹幕图层都未变化时跳过重复 CPU 合成与 flush，避免暂停/缓冲/30fps 空耗电。
+            if lastEnqueuedFrame === input.frame, lastOverlay === overlay, lastEnqueuedFrame != nil {
+                report(at: now)
+                return
+            }
             if input.rate == 0 { flush() } // Replace a paused frame; don't accumulate identical timestamps.
             guard isReady() else { dropped += 1; report(at: now); return }
             let pts = CMTimeAdd(input.mediaTime,
                 CMTime(seconds: max(0, now - input.hostTime) * Double(input.rate), preferredTimescale: 60_000))
             let start = CACurrentMediaTime()
-            // Text layout/rasterization never runs on the video queue. If that
-            // worker is busy, reuse its last compatible overlay over NEW video.
-            let overlay = danmakuRenderer.image(snapshot: input.snapshot,
-                size: PiPFrameCompositor.size(for: input.frame), at: now)
             guard let sample = compositor.compose(input.frame, overlay: overlay, at: now,
                                                    presentationTimeStamp: pts) else {
                 dropped += 1

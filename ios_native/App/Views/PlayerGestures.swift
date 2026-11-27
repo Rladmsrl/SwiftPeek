@@ -258,6 +258,7 @@ struct PlayerHUDView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
+        .environment(\.colorScheme, .dark)
         .glassEffect(.regular.tint(.black.opacity(0.35)), in: .rect(cornerRadius: 16))
         .transition(.opacity.combined(with: .scale(scale: 0.94)))
     }
@@ -296,6 +297,7 @@ private struct PlayerControlChrome: ViewModifier {
             .padding(.horizontal, 12)
             .frame(minWidth: Self.minimumSide, minHeight: Self.minimumSide)
             .contentShape(.capsule)
+            .environment(\.colorScheme, .dark)
             .glassEffect(.regular.interactive(), in: .capsule)
             .opacity(isEnabled ? 1 : 0.45)
     }
@@ -325,6 +327,8 @@ struct PlayerGestureSurface: View {
     /// 否则识别成功的瞬间数值会先跳一格（minimumDistance 那 8pt 会被算进去）。
     @State private var anchorTranslation: CGFloat = 0
     @State private var hudDismissTask: Task<Void, Never>?
+    @GestureState private var isDraggingGesture = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
@@ -340,10 +344,34 @@ struct PlayerGestureSurface: View {
                     onSingleTap()
                 }
         }
+        .onChange(of: isDraggingGesture) { _, dragging in
+            if !dragging, activeKind != nil || dragRejected {
+                activeKind = nil
+                dragRejected = false
+                scheduleHUDDismiss()
+            }
+        }
+        .onChange(of: isLocked) { _, locked in
+            if locked {
+                activeKind = nil
+                dragRejected = false
+                hudDismissTask?.cancel()
+                hud = nil
+            }
+        }
+        .onDisappear {
+            activeKind = nil
+            dragRejected = false
+            hudDismissTask?.cancel()
+            hudDismissTask = nil
+        }
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 8)
+            .updating($isDraggingGesture) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 guard !isLocked, size.height > 0 else { return }
 
@@ -387,7 +415,7 @@ struct PlayerGestureSurface: View {
         hudDismissTask = Task {
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) { hud = nil }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { hud = nil }
         }
     }
 }

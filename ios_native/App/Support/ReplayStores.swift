@@ -92,6 +92,7 @@ final class ReplayProgressStore {
             for (key, _) in stale {
                 storage[key] = nil
                 boxes[key]?.entry = nil
+                boxes.removeValue(forKey: key)
             }
         }
         if let raw = try? JSONEncoder().encode(storage) {
@@ -196,10 +197,13 @@ final class ReplaySession {
     private(set) var qualities: [DouyuReplayQuality] = []
     private(set) var selectedQualityIndex = 0
     private(set) var chapters: [DouyuReplayChapter] = []
+    /// 当前进度所在的章节（仅章节变化时写入，避免 4Hz 进度刷新牵连整个章节列表重绘）
+    private(set) var currentChapter: DouyuReplayChapter?
     /// 同一场直播的全部分段
     private(set) var segments: [DouyuReplayVideo] = []
     private(set) var phase: LoadPhase = .idle
     private(set) var feed: ReplayDanmakuFeed?
+    @ObservationIgnored private var danmakuCache: ReplayDanmakuCache?
     var isDanmakuVisible = true {
         didSet { if isDanmakuVisible != oldValue { player.danmakuVisibilityChanged() } }
     }
@@ -218,7 +222,10 @@ final class ReplaySession {
     init(service: DouyuReplayService = DouyuReplayService()) {
         self.service = service
         player.onTick = { [weak self] time in self?.tick(time) }
-        player.onSeek = { [weak self] time in self?.feed?.reset(at: time) }
+        player.onSeek = { [weak self] time in
+            self?.feed?.reset(at: time)
+            self?.updateCurrentChapter(for: time)
+        }
         player.onFailure = { [weak self] message in self?.recover(message) }
         player.onEnded = { [weak self] in self?.playbackEnded() }
     }
@@ -248,10 +255,11 @@ final class ReplaySession {
         return segments[index + 1]
     }
 
-    /// 当前进度所在的章节
-    var currentChapter: DouyuReplayChapter? {
-        let time = player.displayTime
-        return chapters.last { $0.start <= time }
+    private func updateCurrentChapter(for time: TimeInterval) {
+        let matched = chapters.last { $0.start <= time }
+        if currentChapter?.id != matched?.id {
+            currentChapter = matched
+        }
     }
 
     var duration: TimeInterval { player.duration > 0 ? player.duration : detail?.duration ?? 0 }
@@ -271,13 +279,21 @@ final class ReplaySession {
         self.hashID = hashID
         detail = nil
         chapters = []
+        currentChapter = nil
         qualities = []
         recoveries = 0
         phase = .loading
         player.pause()
 
         if !segments.contains(where: { $0.hashID == hashID }) { segments = [] }
-        let feed = ReplayDanmakuFeed(hashID: hashID, service: service)
+        let service = self.service
+        let cache = ReplayDanmakuCache { startMS in
+            try await service.danmaku(hashID: hashID, from: startMS)
+        }
+        danmakuCache = cache
+        let feed = ReplayDanmakuFeed { startMS in
+            try await cache.batch(from: startMS)
+        }
         let settings = self.settings
         feed.isBlocked = { [weak settings] text in settings?.isBlocked(text) ?? false }
         self.feed = feed
@@ -326,6 +342,7 @@ final class ReplaySession {
             let chapters = (try? await service.chapters(hashID: hashID)) ?? []
             guard let self, self.isCurrent(token) else { return }
             self.chapters = chapters
+            self.updateCurrentChapter(for: self.player.displayTime)
         })
         if !segments.contains(where: { $0.hashID == hashID }), !detail.upID.isEmpty {
             extrasTasks.append(Task { [weak self] in
@@ -334,8 +351,10 @@ final class ReplaySession {
                 self.segments = segments
             })
         }
+        let cache = danmakuCache
         heat.start(duration: detail.duration) { start in
-            try await service.danmaku(hashID: hashID, from: start)
+            if let cache { return try await cache.batch(from: start) }
+            return try await service.danmaku(hashID: hashID, from: start)
         }
     }
 
@@ -402,6 +421,7 @@ final class ReplaySession {
 
     private func tick(_ time: TimeInterval) {
         feed?.update(time: time)
+        updateCurrentChapter(for: time)
         if player.state == .playing { recoveries = 0 }
         saveProgress(force: false)
     }

@@ -192,7 +192,7 @@ public extension LiveRoomBrief {
 }
 
 public struct LivePlayQuality: Identifiable, Sendable {
-    public var id: String { quality }
+    public var id: String { "\(sort)-\(quality)" }
     public let quality: String
     public let payload: any LiveSitePayload
     public let sort: Int
@@ -266,20 +266,13 @@ public struct LiveMessageColor: Hashable, Sendable {
 
     public static let white = LiveMessageColor(255, 255, 255)
 
-    /// 与 Dart 版 numberToColor 等价：兼容 4/6/8 位十六进制
+    /// 与 Dart 版 numberToColor 等价：支持带前导零的 RGB 及 8 位 ARGB 整数，拒绝负值
     public static func fromNumber(_ value: Int) -> LiveMessageColor {
-        var hex = String(value, radix: 16)
-        if hex.count == 4 { hex = "00" + hex }
-        func byte(_ start: Int) -> Int {
-            let chars = Array(hex)
-            guard start + 1 < chars.count else { return 255 }
-            return Int(String(chars[start...(start + 1)]), radix: 16) ?? 255
-        }
-        switch hex.count {
-        case 6: return LiveMessageColor(byte(0), byte(2), byte(4))
-        case 8: return LiveMessageColor(byte(2), byte(4), byte(6))
-        default: return .white
-        }
+        guard value >= 0, value <= 0xFFFF_FFFF else { return .white }
+        let r = (value >> 16) & 0xFF
+        let g = (value >> 8) & 0xFF
+        let b = value & 0xFF
+        return LiveMessageColor(r, g, b)
     }
 }
 

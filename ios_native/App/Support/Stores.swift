@@ -47,12 +47,51 @@ final class RoomStatusConfirmations {
     private var nextToken = 0
     private var running = 0
     private var waiters: [(ticket: Int, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var unavailableObservers: [UUID: @MainActor (String) -> Void] = [:]
     private let lookup: @MainActor (String) async throws -> LiveRoomStatus
     private let now: () -> Date
 
     init(lookup: (@MainActor (String) async throws -> LiveRoomStatus)? = nil, now: @escaping () -> Date = Date.init) {
         self.lookup = lookup ?? { try await Sites.douyu.roomBrief(roomID: $0).status }
         self.now = now
+    }
+
+    @discardableResult
+    func observeUnavailable(_ handler: @escaping @MainActor (String) -> Void) -> UUID {
+        let token = UUID()
+        unavailableObservers[token] = handler
+        return token
+    }
+
+    func removeObserver(_ token: UUID?) {
+        guard let token else { return }
+        unavailableObservers.removeValue(forKey: token)
+    }
+
+    /// 记录来自直播间详情、断流重连或关注刷新的权威开播状态；若确认下播/轮播，立即通知发现页移除。
+    func record(roomID: String, status: LiveRoomStatus) {
+        guard !roomID.isEmpty, status != .unknown, status != .loopCandidate else { return }
+        let stamp = now()
+        let entry = box(for: roomID)
+        if entry.status != status { entry.status = status }
+        entry.confirmedAt = stamp
+        pruneIfNeeded(keeping: roomID, at: stamp)
+        if status == .offline || status == .looping {
+            notifyUnavailable(roomID)
+        }
+    }
+
+    private func notifyUnavailable(_ roomID: String) {
+        for observer in Array(unavailableObservers.values) {
+            observer(roomID)
+        }
+    }
+
+    private func pruneIfNeeded(keeping id: String, at stamp: Date) {
+        guard boxes.count > 256 else { return }
+        boxes = boxes.filter { key, box in
+            key == id || inFlight[key] != nil || stamp.timeIntervalSince(box.lastAccessedAt) < Self.lifetime * 5
+        }
     }
 
     private func box(for id: String) -> RoomStatusBox {
@@ -67,9 +106,23 @@ final class RoomStatusConfirmations {
     }
 
     /// 待确认的房间在确认前不显示状态；确认过期后仍沿用上次结果，直到重新确认完成。
+    /// 对于普通列表项，若近期已从房间详情/关注刷新/重连中拿到权威状态，则优先返回该权威状态。
     func status(of room: LiveRoomItem) -> LiveRoomStatus {
-        guard room.status == .loopCandidate else { return room.status }
-        return box(for: room.roomID).status
+        if room.status == .loopCandidate {
+            return box(for: room.roomID).status
+        }
+        if let existing = boxes[room.roomID],
+           let confirmedAt = existing.confirmedAt,
+           now().timeIntervalSince(confirmedAt) < Self.lifetime {
+            return existing.status
+        }
+        return room.status
+    }
+
+    /// 确认并返回房间状态（用于发现页在展示前过滤掉轮播和未开播房间）。
+    func confirm(_ room: LiveRoomItem) async -> LiveRoomStatus {
+        await confirmIfNeeded(room)
+        return status(of: room)
     }
 
     /// 由卡片的 `.task` 调用。卡片滑出屏幕时任务被取消；同一房间的所有卡片都走开后，
@@ -117,10 +170,9 @@ final class RoomStatusConfirmations {
         let entry = box(for: id)
         if entry.status != status { entry.status = status }
         entry.confirmedAt = stamp
-        if boxes.count > 256 {
-            boxes = boxes.filter { key, box in
-                key == id || inFlight[key] != nil || stamp.timeIntervalSince(box.lastAccessedAt) < Self.lifetime * 5
-            }
+        pruneIfNeeded(keeping: id, at: stamp)
+        if status == .offline || status == .looping {
+            notifyUnavailable(id)
         }
     }
 
@@ -167,10 +219,51 @@ final class RecommendStore {
     /// 下拉刷新会让进行中的 loadMore 作废，避免旧页数据接到新列表上。
     private var loadGeneration = 0
     @ObservationIgnored private var loadMoreTask: Task<Void, Never>?
+    @ObservationIgnored private let confirmations: RoomStatusConfirmations
+    @ObservationIgnored private var unavailableObserver: UUID?
     private let fetch: @MainActor (Int) async throws -> LiveCategoryResult
 
-    init(fetch: (@MainActor (Int) async throws -> LiveCategoryResult)? = nil) {
+    init(
+        confirmations: RoomStatusConfirmations? = nil,
+        fetch: (@MainActor (Int) async throws -> LiveCategoryResult)? = nil
+    ) {
+        let resolvedConfirmations = confirmations ?? .shared
+        self.confirmations = resolvedConfirmations
         self.fetch = fetch ?? { try await Sites.douyu.recommendRooms(page: $0) }
+        self.unavailableObserver = resolvedConfirmations.observeUnavailable { [weak self] id in
+            self?.rooms.removeAll { $0.roomID == id }
+        }
+    }
+
+    isolated deinit {
+        confirmations.removeObserver(unavailableObserver)
+    }
+
+    /// 发现页只展示在线直播中的房间：
+    /// 1. 列表明确标为未开播/轮播，或近期已确认为未开播/轮播的直接滤掉；
+    /// 2. 轮播类型房间（`.loopCandidate`）并发逐房确认，仅保留确认为 `.live` 的房间；
+    /// 3. 确认接口异常时保守过滤，不让未确认的轮播房混入发现页。
+    private func filterLiveRooms(_ items: [LiveRoomItem]) async -> [LiveRoomItem] {
+        guard !items.isEmpty else { return [] }
+        let candidates = items.filter { confirmations.status(of: $0) == .loopCandidate }
+        if !candidates.isEmpty {
+            let store = confirmations
+            await withTaskGroup(of: Void.self) { group in
+                for item in candidates {
+                    group.addTask { @MainActor in
+                        await store.confirmIfNeeded(item)
+                    }
+                }
+            }
+        }
+        return items.filter { item in
+            switch confirmations.status(of: item) {
+            case .offline, .looping, .loopCandidate:
+                return false
+            case .live, .unknown:
+                return true
+            }
+        }
     }
 
     /// 列表只在这次加载时准确。App 长时间开着，回到前台时超过这个时长就重新加载。
@@ -193,10 +286,23 @@ final class RecommendStore {
         let generation = loadGeneration
         phase = .loading
         do {
-            let result = try await fetch(1)
+            var currentPage = 1
+            var result = try await fetch(currentPage)
             guard generation == loadGeneration else { return }
-            rooms = result.items
-            page = 1
+            var filtered = await filterLiveRooms(result.items)
+            guard generation == loadGeneration else { return }
+            var extraFetches = 0
+            while filtered.isEmpty, result.hasMore, extraFetches < 2 {
+                currentPage += 1
+                extraFetches += 1
+                result = try await fetch(currentPage)
+                guard generation == loadGeneration else { return }
+                filtered = await filterLiveRooms(result.items)
+                guard generation == loadGeneration else { return }
+            }
+            var seen = Set<String>()
+            rooms = filtered.filter { seen.insert($0.roomID).inserted }
+            page = currentPage
             hasMore = result.hasMore
             loadedAt = Date()
             phase = .loaded
@@ -220,7 +326,7 @@ final class RecommendStore {
 
         isLoadingMore = true
         let generation = loadGeneration
-        let nextPage = page + 1
+        let startPage = page + 1
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -230,13 +336,26 @@ final class RecommendStore {
                 }
             }
             do {
-                let result = try await self.fetch(nextPage)
-                guard generation == self.loadGeneration, !Task.isCancelled else { return }
-                self.page = nextPage
-                // 斗鱼分页偶发重复，按 roomID 去重
-                let existing = Set(self.rooms.map(\.roomID))
-                self.rooms.append(contentsOf: result.items.filter { !existing.contains($0.roomID) })
-                self.hasMore = result.hasMore
+                var targetPage = startPage
+                var attempts = 0
+                while attempts < 3 {
+                    attempts += 1
+                    let result = try await self.fetch(targetPage)
+                    guard generation == self.loadGeneration, !Task.isCancelled else { return }
+                    let filtered = await self.filterLiveRooms(result.items)
+                    guard generation == self.loadGeneration, !Task.isCancelled else { return }
+                    self.page = targetPage
+                    self.hasMore = result.hasMore
+                    // 斗鱼分页偶发重复，按 roomID 去重
+                    let existing = Set(self.rooms.map(\.roomID))
+                    let fresh = filtered.filter { !existing.contains($0.roomID) }
+                    if !fresh.isEmpty {
+                        self.rooms.append(contentsOf: fresh)
+                        return
+                    }
+                    guard result.hasMore else { return }
+                    targetPage += 1
+                }
             } catch {
                 // 瞬时错误或取消不锁死 hasMore，继续滚动时可自动重试
             }
@@ -403,6 +522,10 @@ final class SearchStore {
             phase = .idle
             return
         }
+        if trimmed != activeKeyword {
+            rooms = []
+            anchors = []
+        }
         activeKeyword = trimmed
         let generation = searchGeneration
         let currentScope = scope
@@ -558,6 +681,19 @@ final class RoomStore {
     /// 但弹幕恢复只撤回自己发的那条，不能把「取流失败…」一起清掉；
     /// 取流错误正在显示时，弹幕提示也不覆盖它。
     private var danmakuConnectionNotice: String?
+    @ObservationIgnored private var transientNoticeTask: Task<Void, Never>?
+
+    /// 展示短暂提示（如弱网自动降清晰度），数秒后自动淡出，避免常驻遮挡弹幕栏。
+    func showTransientNotice(_ text: String, duration: Duration = .seconds(5)) {
+        transientNoticeTask?.cancel()
+        danmakuNotice = text
+        transientNoticeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: duration) } catch { return }
+            guard let self, self.danmakuNotice == text else { return }
+            self.danmakuNotice = self.danmakuConnectionNotice
+            self.transientNoticeTask = nil
+        }
+    }
 
     /// 由 RoomView 注入：用于按设置过滤弹幕、选默认清晰度、写观看历史
     private var settings: AppSettings?
@@ -632,6 +768,11 @@ final class RoomStore {
                 guard isCurrentRequest(generation) else { return }
                 detail = loaded
                 phase = .loaded
+                let authoritativeStatus = LiveRoomStatus(isLiving: loaded.isLiving, isRecord: loaded.isRecord)
+                RoomStatusConfirmations.shared.record(roomID: loaded.roomID, status: authoritativeStatus)
+                if roomID != loaded.roomID {
+                    RoomStatusConfirmations.shared.record(roomID: roomID, status: authoritativeStatus)
+                }
                 if let settings, settings.historyEnabled {
                     library?.recordHistory(detail: loaded, limit: settings.historyLimit)
                 }
@@ -747,6 +888,10 @@ final class RoomStore {
                 guard isCurrentRequest(generation) else { return nil }
                 if !confirmed.isLiving {
                     offlineNotice = confirmed.isRecord ? "当前为轮播内容" : "主播已下播"
+                    RoomStatusConfirmations.shared.record(roomID: roomID, status: confirmed.status)
+                    if detail.roomID != roomID {
+                        RoomStatusConfirmations.shared.record(roomID: detail.roomID, status: confirmed.status)
+                    }
                     LiveDiagnostics.record("room.offlineConfirmed", roomID: roomID)
                     return nil
                 }
@@ -823,6 +968,10 @@ final class RoomStore {
         guard !Task.isCancelled,
               let confirmed = try? await site.roomBrief(roomID: roomID), !Task.isCancelled,
               !confirmed.isLiving else { return nil }
+        RoomStatusConfirmations.shared.record(roomID: roomID, status: confirmed.status)
+        if let canonical = detail?.roomID, canonical != roomID {
+            RoomStatusConfirmations.shared.record(roomID: canonical, status: confirmed.status)
+        }
         return confirmed.isRecord ? "当前为轮播内容" : "主播已下播"
     }
 
@@ -947,6 +1096,8 @@ final class RoomStore {
 
     func stop() async {
         cancelPendingStreamRequest()
+        transientNoticeTask?.cancel()
+        transientNoticeTask = nil
         flushGeneration += 1
         flushTask?.cancel()
         flushTask = nil

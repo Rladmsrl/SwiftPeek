@@ -1,5 +1,6 @@
 import SimpleLiveKit
 import SwiftUI
+import UIKit
 
 // MARK: - 关注
 
@@ -7,6 +8,8 @@ import SwiftUI
 struct FollowView: View {
     @Environment(LibraryStore.self) private var library
     @State private var path = NavigationPath()
+    @State private var isShowing = false
+    @State private var editMode: EditMode = .inactive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -22,11 +25,17 @@ struct FollowView: View {
                     }
                 } else {
                     let groups = library.followGroups()
-                    // 「其余」里只有确认未开播的才归到未开播；没查到或查询失败的单列为状态未知
-                    let offline = groups.rest.filter { library.followStatus($0.roomID) == .offline }
-                    let unknown = groups.rest.filter { library.followStatus($0.roomID) != .offline }
                     let grouped = !groups.live.isEmpty || !groups.looping.isEmpty
                     List {
+                        if library.isRefreshingFollows {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在更新开播状态…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .listRowBackground(Color.clear)
+                        }
                         if !groups.live.isEmpty {
                             Section {
                                 rows(groups.live)
@@ -44,18 +53,18 @@ struct FollowView: View {
                                 Label("轮播中 · \(groups.looping.count)", systemImage: "repeat")
                             }
                         }
-                        if !offline.isEmpty {
+                        if !groups.offline.isEmpty {
                             Section {
-                                rows(offline)
+                                rows(groups.offline)
                             } header: {
-                                if grouped || !unknown.isEmpty { Text("未开播") }
+                                if grouped || !groups.unknown.isEmpty { Text("未开播") }
                             }
                         }
-                        if !unknown.isEmpty {
+                        if !groups.unknown.isEmpty {
                             Section {
-                                rows(unknown)
+                                rows(groups.unknown)
                             } header: {
-                                if grouped || !offline.isEmpty { Text("状态未知") }
+                                if grouped || !groups.offline.isEmpty { Text("状态未知") }
                             }
                         }
                         Section {
@@ -70,6 +79,7 @@ struct FollowView: View {
                             .padding(.top, 4)
                         }
                     }
+                    .environment(\.editMode, $editMode)
                     .animation(reduceMotion ? nil : Theme.glide, value: groups.live.map(\.roomID) + groups.looping.map(\.roomID))
                 }
             }
@@ -78,25 +88,37 @@ struct FollowView: View {
             .toolbar {
                 if !library.follows.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
-                        EditButton()
+                        Button(editMode.isEditing ? "完成" : "编辑") {
+                            withAnimation(reduceMotion ? nil : Theme.snap) {
+                                editMode = editMode.isEditing ? .inactive : .active
+                            }
+                        }
                     }
                 }
+            }
+            .onChange(of: library.follows.isEmpty) { _, empty in
+                if empty { editMode = .inactive }
             }
             .refreshable { await library.refreshFollowStatus() }
             // 只补查缺状态的主播或按过期刷新，规则由 LibraryStore 统一，Mac 与 iOS 一致
             .task { await library.refreshFollowStatusOnAppear() }
-            .refreshesWhenReturning { await library.refreshFollowStatusIfStale() }
+            .onAppear { isShowing = true }
+            .onDisappear { isShowing = false }
+            .refreshesWhenReturning { if isShowing { await library.refreshFollowStatusIfStale() } }
         }
     }
 
     private func rows(_ items: [FollowedRoom]) -> some View {
         ForEach(items) { item in
-            NavigationLink(value: RoomRoute(roomID: item.roomID, title: item.title)) {
+            NavigationLink(value: RoomRoute(roomID: item.roomID, title: item.userName.isEmpty ? item.title : item.userName)) {
                 FollowRow(item: item, status: library.followStatus(item.roomID))
             }
             .contextMenu {
                 Button("查看录像", systemImage: "play.rectangle.on.rectangle") {
                     path.append(ReplayRoute(roomID: item.roomID))
+                }
+                Button("复制房间号", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = item.roomID
                 }
             }
             .swipeActions(edge: .leading) {
@@ -189,8 +211,16 @@ struct HistoryView: View {
         } else {
             List {
                 ForEach(library.history) { item in
-                    NavigationLink(value: RoomRoute(roomID: item.roomID, title: item.title)) {
+                    NavigationLink(value: RoomRoute(roomID: item.roomID, title: item.userName.isEmpty ? item.title : item.userName)) {
                         HistoryRow(item: item)
+                    }
+                    .contextMenu {
+                        NavigationLink(value: ReplayRoute(roomID: item.roomID)) {
+                            Label("查看录像", systemImage: "play.rectangle.on.rectangle")
+                        }
+                        Button("复制房间号", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = item.roomID
+                        }
                     }
                 }
                 .onDelete { library.removeHistory(at: $0) }
@@ -223,6 +253,7 @@ private struct HistoryRow: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -272,9 +303,17 @@ struct MineView: View {
                     Section("最近观看") {
                         ForEach(library.history.prefix(5)) { item in
                             NavigationLink(
-                                value: RoomRoute(roomID: item.roomID, title: item.title)
+                                value: RoomRoute(roomID: item.roomID, title: item.userName.isEmpty ? item.title : item.userName)
                             ) {
                                 HistoryRow(item: item)
+                            }
+                            .contextMenu {
+                                NavigationLink(value: ReplayRoute(roomID: item.roomID)) {
+                                    Label("查看录像", systemImage: "play.rectangle.on.rectangle")
+                                }
+                                Button("复制房间号", systemImage: "doc.on.doc") {
+                                    UIPasteboard.general.string = item.roomID
+                                }
                             }
                         }
                     }

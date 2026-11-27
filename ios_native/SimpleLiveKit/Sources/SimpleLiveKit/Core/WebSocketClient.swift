@@ -46,6 +46,7 @@ public actor WebSocketClient {
     private var reconnectTask: Task<Void, Never>?
     private var pathToken: UUID?
     private var pathState: (satisfied: Bool, interfaces: [String])?
+    private var lastPathSequence: UInt64 = 0
 
     private var reconnectAttempts = 0
     private var usedBackup = false
@@ -180,12 +181,15 @@ public actor WebSocketClient {
         await send(payload)
     }
 
-    public func send(_ data: Data) async {
-        guard status == .connected, let task else { return }
+    @discardableResult
+    public func send(_ data: Data) async -> Bool {
+        guard status == .connected, let socket = task else { return false }
         do {
-            try await task.send(.data(data))
+            try await socket.send(.data(data))
+            return socket === task && status == .connected
         } catch {
-            handleFailure(error, from: task)
+            handleFailure(error, from: socket)
+            return false
         }
     }
 
@@ -226,14 +230,16 @@ public actor WebSocketClient {
 
     private func startPathMonitorIfNeeded() {
         guard pathToken == nil else { return }
-        pathToken = WebSocketPathHub.shared.observe { [weak self] satisfied, interfaces in
-            Task { await self?.pathChanged(satisfied: satisfied, interfaces: interfaces) }
+        pathToken = WebSocketPathHub.shared.observe { [weak self] sequence, satisfied, interfaces in
+            Task { await self?.pathChanged(sequence: sequence, satisfied: satisfied, interfaces: interfaces) }
         }
     }
 
     /// 网络从不可用恢复，或活跃网卡切换（Wi-Fi ↔ 蜂窝）：不等退避，立即重建。
     /// 旧连接绑在失效接口上不会立刻报错，必须主动切掉，否则要等到 2.5 个心跳周期才发现。
-    private func pathChanged(satisfied: Bool, interfaces: [String]) {
+    private func pathChanged(sequence: UInt64, satisfied: Bool, interfaces: [String]) {
+        guard sequence > lastPathSequence else { return }
+        lastPathSequence = sequence
         let previous = pathState
         pathState = (satisfied, interfaces)
         guard let previous else { return }
@@ -289,8 +295,9 @@ private final class WebSocketPathHub: @unchecked Sendable {
     private let queue = DispatchQueue(label: "SimpleLiveKit.WebSocketClient.path", qos: .utility)
     private let monitor = NWPathMonitor()
     private var started = false
-    private var latest: (satisfied: Bool, interfaces: [String])?
-    private var observers: [UUID: @Sendable (Bool, [String]) -> Void] = [:]
+    private var latest: (sequence: UInt64, satisfied: Bool, interfaces: [String])?
+    private var nextSequence: UInt64 = 0
+    private var observers: [UUID: @Sendable (UInt64, Bool, [String]) -> Void] = [:]
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
@@ -300,7 +307,7 @@ private final class WebSocketPathHub: @unchecked Sendable {
         }
     }
 
-    func observe(_ handler: @escaping @Sendable (Bool, [String]) -> Void) -> UUID {
+    func observe(_ handler: @escaping @Sendable (UInt64, Bool, [String]) -> Void) -> UUID {
         let token = UUID()
         lock.lock()
         observers[token] = handler
@@ -310,7 +317,7 @@ private final class WebSocketPathHub: @unchecked Sendable {
             monitor.start(queue: queue)
         }
         lock.unlock()
-        if let snapshot { handler(snapshot.satisfied, snapshot.interfaces) }
+        if let snapshot { handler(snapshot.sequence, snapshot.satisfied, snapshot.interfaces) }
         return token
     }
 
@@ -322,9 +329,11 @@ private final class WebSocketPathHub: @unchecked Sendable {
 
     private func publish(satisfied: Bool, interfaces: [String]) {
         lock.lock()
-        latest = (satisfied, interfaces)
+        nextSequence &+= 1
+        let sequence = nextSequence
+        latest = (sequence, satisfied, interfaces)
         let handlers = Array(observers.values)
         lock.unlock()
-        for handler in handlers { handler(satisfied, interfaces) }
+        for handler in handlers { handler(sequence, satisfied, interfaces) }
     }
 }

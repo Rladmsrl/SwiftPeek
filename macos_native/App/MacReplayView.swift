@@ -10,19 +10,24 @@ private enum ReplayPanel: String, CaseIterable, Identifiable {
 /// 录像窗口：左侧播放器（弹幕飞屏 + 热度进度条），右侧弹幕回放 / AI 章节 / 选集。
 struct MacReplayView: View {
     let route: ReplayRoute
-    @State private var sessionBox = LazyBox<ReplaySession>()
+    @State private var sessionBox = LazyViewObject<ReplaySession>()
+    @State private var needsSessionReset = false
     @State private var list: ReplayListStore?
     @State private var progress = ReplayProgressStore.shared
     @State private var panel: ReplayPanel
     @State private var showPanel = true
     @State private var pointerActive = true
     @State private var showingDanmakuSettings = false
+    @State private var hoveringControls = false
+    @State private var isScrubbing = false
+    @State private var isFullscreen = false
     @State private var hideTask: Task<Void, Never>?
     @State private var listRefreshTask: Task<Void, Never>?
     @State private var followDanmaku = true
     @State private var windowOccluded = false
     @State private var window: NSWindow?
     @Environment(AppSettings.self) private var settings
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -33,7 +38,7 @@ struct MacReplayView: View {
     }
 
     /// Created once per window; re-initialising the view never builds a throwaway AVPlayer.
-    private var session: ReplaySession { sessionBox.get { ReplaySession() } }
+    private var session: ReplaySession { sessionBox { ReplaySession() } }
     private var player: ReplayPlayer { session.player }
     private var detail: DouyuReplayDetail? { session.detail }
     private var roomID: String? {
@@ -71,9 +76,11 @@ struct MacReplayView: View {
             }
         }
         .background(WindowReader { resolved in
+            guard let resolved else { return }
             window = resolved
-            resolved?.isReleasedWhenClosed = false
-            windowOccluded = resolved.map { !$0.occlusionState.contains(.visible) } ?? false
+            resolved.isReleasedWhenClosed = false
+            isFullscreen = resolved.styleMask.contains(.fullScreen)
+            windowOccluded = !resolved.occlusionState.contains(.visible)
             player.onPiPRestore = { [weak resolved] in
                 resolved?.deminiaturize(nil)
                 resolved?.makeKeyAndOrderFront(nil)
@@ -86,6 +93,12 @@ struct MacReplayView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { notification in
             guard let changed = notification.object as? NSWindow, changed === window else { return }
             windowOccluded = !changed.occlusionState.contains(.visible)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            if let target = notification.object as? NSWindow, target === window { isFullscreen = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            if let target = notification.object as? NSWindow, target === window { isFullscreen = false }
         }
         // 外部链接统一交给主窗口处理
         .onOpenURL { MacExternalLinks.deliver($0) }
@@ -109,9 +122,14 @@ struct MacReplayView: View {
         listRefreshTask = nil
         MacSessionRegistry.unregister(session)
         session.close()
+        needsSessionReset = true
     }
 
     private func start() {
+        if needsSessionReset {
+            needsSessionReset = false
+            sessionBox.reset()
+        }
         session.configure(settings: settings)
         MacSessionRegistry.register(session)
         if let hashID = route.hashID { session.open(hashID: hashID, start: route.start) }
@@ -131,7 +149,9 @@ struct MacReplayView: View {
 
     // MARK: 播放区
 
-    private var controlsShown: Bool { pointerActive || showingDanmakuSettings || !player.isPlaying }
+    private var controlsShown: Bool {
+        pointerActive || showingDanmakuSettings || hoveringControls || isScrubbing || !player.isPlaying
+    }
 
     private var video: some View {
         ZStack {
@@ -165,6 +185,7 @@ struct MacReplayView: View {
             case .active: revealControls()
             case .ended:
                 hideTask?.cancel()
+                guard !hoveringControls, !showingDanmakuSettings, !isScrubbing else { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { pointerActive = false }
             }
         }
@@ -179,7 +200,7 @@ struct MacReplayView: View {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled, player.isPlaying else { return }
+            guard !Task.isCancelled, player.isPlaying, !showingDanmakuSettings, !hoveringControls, !isScrubbing else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { pointerActive = false }
             if window?.styleMask.contains(.fullScreen) == true { NSCursor.setHiddenUntilMouseMoves(true) }
         }
@@ -242,6 +263,9 @@ struct MacReplayView: View {
             }
         }.padding(28).foregroundStyle(.white)
             .glassEffect(.regular, in: .rect(cornerRadius: 24)).environment(\.colorScheme, .dark)
+            .contentShape(.rect)
+            .onTapGesture(count: 2) {}
+            .onTapGesture {}
     }
 
     private func statusCard(symbol: String, text: String, action: String?, perform: @escaping () -> Void) -> some View {
@@ -254,6 +278,9 @@ struct MacReplayView: View {
         }.padding(28).frame(maxWidth: 360)
             .glassEffect(.regular, in: .rect(cornerRadius: 24))
             .environment(\.colorScheme, .dark)
+            .contentShape(.rect)
+            .onTapGesture(count: 2) {}
+            .onTapGesture {}
             .padding(.horizontal, 20)
     }
 
@@ -263,7 +290,12 @@ struct MacReplayView: View {
         VStack(spacing: 4) {
             ObservationScope {
                 ReplayScrubber(time: player.displayTime, duration: session.duration, buffered: player.bufferedTime,
-                               heat: session.heat.bins, chapters: session.chapters) { session.seek(to: $0) }
+                               heat: session.heat.bins, chapters: session.chapters,
+                               onEditingChanged: { scrubbing in
+                                   isScrubbing = scrubbing
+                                   if scrubbing { hideTask?.cancel(); pointerActive = true }
+                                   else { revealControls() }
+                               }) { session.seek(to: $0) }
             }
             .padding(.horizontal, 4)
             ViewThatFits(in: .horizontal) {
@@ -275,6 +307,10 @@ struct MacReplayView: View {
         .glassEffect(.regular, in: .rect(cornerRadius: 22))
         .environment(\.colorScheme, .dark)
         .contentShape(.rect(cornerRadius: 22))
+        .onHover { hovering in
+            hoveringControls = hovering
+            if hovering { hideTask?.cancel() } else { revealControls() }
+        }
         .onTapGesture(count: 2) {}  // 点到控制条空白处既不暂停也不切换全屏
         .onTapGesture {}
         .padding(14)
@@ -285,12 +321,16 @@ struct MacReplayView: View {
         HStack(spacing: expanded ? 8 : 4) {
             Button { player.togglePlay() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 15)).frame(width: 20)
-            }.help("播放 / 暂停（空格）")
-            Button { session.skip(by: -10) } label: { Image(systemName: "gobackward.10") }.help("后退 10 秒（←）")
-            Button { session.skip(by: 10) } label: { Image(systemName: "goforward.10") }.help("前进 10 秒（→）")
+            }
+            .help("播放 / 暂停（空格）")
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+            Button { session.skip(by: -10) } label: { Image(systemName: "gobackward.10") }
+                .help("后退 10 秒（←）").accessibilityLabel("后退 10 秒")
+            Button { session.skip(by: 10) } label: { Image(systemName: "goforward.10") }
+                .help("前进 10 秒（→）").accessibilityLabel("前进 10 秒")
             if let next = session.nextSegment {
                 Button { session.open(hashID: next.hashID, start: 0) } label: { Image(systemName: "forward.end.fill") }
-                    .help("下一段：\(next.title)")
+                    .help("下一段：\(next.title)").accessibilityLabel("下一段")
             }
             ObservationScope {
                 Text("\(ReplayPlayer.format(player.displayTime)) / \(ReplayPlayer.format(session.duration))")
@@ -324,19 +364,33 @@ struct MacReplayView: View {
                 .padding(.horizontal, 6)
             PlayerDanmakuControl(isVisible: Binding(get: { session.isDanmakuVisible },
                                                     set: { session.isDanmakuVisible = $0 }),
-                                 onPresentationChange: { showingDanmakuSettings = $0 })
+                                 onPresentationChange: { shown in
+                                     showingDanmakuSettings = shown
+                                     if shown { hideTask?.cancel() } else { revealControls() }
+                                 })
             Button { player.isMuted.toggle() } label: {
                 Image(systemName: player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 18)
-            }.help("静音（M）")
+            }
+            .help("静音（M）")
+            .accessibilityLabel(player.isMuted ? "取消静音" : "静音")
             if expanded {
-                Slider(value: Binding(get: { player.volume }, set: { player.volume = $0; player.isMuted = false }), in: 0...1)
+                Slider(value: Binding(
+                    get: { player.isMuted ? 0 : player.volume },
+                    set: { player.volume = $0; player.isMuted = $0 <= 0.001 }
+                ), in: 0...1)
                     .frame(width: 70).tint(.white).accessibilityLabel("音量")
                     .padding(.trailing, 4)
             }
             if ReplayPlayer.isPiPSupported {
                 Button { player.togglePiP() } label: { Image(systemName: player.isPiPActive ? "pip.exit" : "pip.enter") }
                     .help("画中画")
+                    .accessibilityLabel(player.isPiPActive ? "退出画中画" : "画中画")
             }
+            Button { window?.toggleFullScreen(nil) } label: {
+                Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .help(isFullscreen ? "退出全屏（⌃⌘F）" : "全屏（⌃⌘F）")
+            .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏")
         }.buttonStyle(MacPlayerButtonStyle()).font(.system(size: 13)).foregroundStyle(.white).tint(.white)
     }
 
@@ -376,7 +430,7 @@ struct MacReplayView: View {
             switch panel {
             case .danmaku: ObservationScope { danmakuPanel }
             case .chapters: ObservationScope { chapterPanel }
-            case .episodes: episodePanel
+            case .episodes: ObservationScope { episodePanel }
             }
         }.macPanel()
     }
@@ -421,6 +475,9 @@ struct MacReplayView: View {
                     .onChange(of: recent.last?.id) { _, id in
                         if followDanmaku && !windowOccluded, let id { proxy.scrollTo(id, anchor: .bottom) }
                     }
+                    .onChange(of: followDanmaku) { _, following in
+                        if following, let id = recent.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                    }
             }
             Toggle("跟随播放进度", isOn: $followDanmaku).toggleStyle(.checkbox)
                 .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -436,7 +493,7 @@ struct MacReplayView: View {
                 .foregroundStyle(.tertiary).frame(width: 44, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.userName).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-                Text(item.text).font(.system(size: 13)).foregroundStyle(item.color.macListForeground)
+                Text(item.text).font(.system(size: 13)).foregroundStyle(item.color.listForeground(for: colorScheme))
                     .lineSpacing(2).multilineTextAlignment(.leading)
             }
             Spacer(minLength: 0)
@@ -522,8 +579,14 @@ struct MacReplayView: View {
                             .task { await list.loadMoreIfNeeded(current: show) }
                     }
                     if list.isLoadingMore { ProgressView().controlSize(.small).frame(maxWidth: .infinity) }
-                } else {
+                } else if session.phase == .loading {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 30)
+                } else {
+                    Text("暂无更多录像")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 30)
                 }
             }.padding(14)
         }.scrollIndicators(.hidden)
@@ -560,8 +623,9 @@ struct MacReplayView: View {
     private func showRow(_ show: DouyuReplayShow) -> some View {
         let current = show.showID == detail?.showID
         let first = show.videos.first
+        let showFraction = show.videos.compactMap { progress.fraction(for: $0.hashID) }.max()
         return HStack(spacing: 11) {
-            thumbnail(first?.cover ?? "", fraction: first.flatMap { progress.fraction(for: $0.hashID) }, playing: current)
+            thumbnail(first?.cover ?? "", fraction: showFraction, playing: current)
             VStack(alignment: .leading, spacing: 5) {
                 Text(show.sessionLabel.isEmpty ? show.title : show.sessionLabel)
                     .font(.system(size: 12, weight: .semibold)).lineLimit(1)
@@ -587,7 +651,10 @@ struct MacReplayView: View {
             .overlay(alignment: .bottom) {
                 if let fraction, fraction > 0 {
                     GeometryReader { geometry in
-                        Capsule().fill(Theme.accent).frame(width: geometry.size.width * fraction, height: 3)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.3))
+                            Capsule().fill(Theme.accent).frame(width: geometry.size.width * fraction)
+                        }
                     }.frame(height: 3).padding(.horizontal, 5).padding(.bottom, 4)
                 }
             }
@@ -596,13 +663,5 @@ struct MacReplayView: View {
                     RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.accent, lineWidth: 1.5)
                 }
             }
-    }
-}
-
-extension LiveMessageColor {
-    /// 斗鱼弹幕大多是纯白，在浅色侧栏里不可读，近白色回退为主文本色
-    var macListForeground: Color {
-        if r > 225, g > 225, b > 225 { return .primary.opacity(0.85) }
-        return Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
     }
 }

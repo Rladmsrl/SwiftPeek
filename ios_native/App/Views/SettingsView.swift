@@ -17,28 +17,28 @@ struct SettingsView: View {
         Form {
             // MARK: 外观
             Section("外观") {
-                Picker("主题", selection: $settings.data.appearance) {
+                Picker("主题", selection: $settings.appearance) {
                     ForEach(AppearanceMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
-                Toggle("列表显示热度", isOn: $settings.data.showHotBadge)
+                Toggle("列表显示热度", isOn: $settings.showHotBadge)
             }
 
             // MARK: 播放
             Section {
-                Picker("默认清晰度", selection: $settings.data.qualityPreference) {
+                Picker("默认清晰度", selection: $settings.qualityPreference) {
                     ForEach(QualityPreference.allCases) { preference in
                         Text(preference.label).tag(preference)
                     }
                 }
-                Toggle("进入直播间自动播放", isOn: $settings.data.autoPlay)
-                Toggle("后台继续播放声音", isOn: $settings.data.backgroundAudio)
+                Toggle("进入直播间自动播放", isOn: $settings.autoPlay)
+                Toggle("后台继续播放声音", isOn: $settings.backgroundAudio)
                 if PiPController.isSupported {
-                    Toggle("切到后台自动画中画", isOn: $settings.data.autoPictureInPicture)
+                    Toggle("切到后台自动画中画", isOn: $settings.autoPictureInPicture)
                 }
-                Toggle("显示分辨率角标", isOn: $settings.data.showResolutionBadge)
-                Toggle("弱网自动降低清晰度", isOn: $settings.data.autoLowerQuality)
+                Toggle("显示分辨率角标", isOn: $settings.showResolutionBadge)
+                Toggle("弱网自动降低清晰度", isOn: $settings.autoLowerQuality)
                 LabeledContent("自动播放缓冲", value: "2–6 秒自适应")
             } header: {
                 Text("播放")
@@ -48,25 +48,25 @@ struct SettingsView: View {
 
             // MARK: 弹幕
             Section("弹幕") {
-                Toggle("默认显示弹幕", isOn: $settings.data.danmakuVisibleByDefault)
+                Toggle("默认显示弹幕", isOn: $settings.danmakuVisibleByDefault)
 
                 Text("字体、字号、可见度与画中画弹幕，可在播放页的“弹幕”下拉面板中调整。")
                     .font(.caption).foregroundStyle(.secondary)
                 sliderRow(
                     title: "显示区域",
-                    value: $settings.data.danmakuAreaRatio,
+                    value: $settings.danmakuAreaRatio,
                     range: 0.2...1.0,
                     step: 0.1,
-                    display: "\(Int(settings.data.danmakuAreaRatio * 100))%"
+                    display: "\(Int((settings.danmakuAreaRatio * 100).rounded()))%"
                 )
                 sliderRow(
                     title: "滚动速度",
-                    value: $settings.data.danmakuSpeed,
+                    value: $settings.danmakuSpeed,
                     range: 60...260,
                     step: 10,
-                    display: "\(Int(settings.data.danmakuSpeed))"
+                    display: "\(Int(settings.danmakuSpeed))"
                 )
-                Toggle("文字描边", isOn: $settings.data.danmakuStroke)
+                Toggle("文字描边", isOn: $settings.danmakuStroke)
             }
 
             // MARK: 屏蔽词
@@ -79,7 +79,7 @@ struct SettingsView: View {
                     Button("添加", action: addKeyword)
                         .disabled(newKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                ForEach(settings.data.blockKeywords, id: \.self) { keyword in
+                ForEach(settings.blockKeywords, id: \.self) { keyword in
                     Text(keyword)
                 }
                 .onDelete { settings.removeBlockKeywords(at: $0) }
@@ -91,12 +91,13 @@ struct SettingsView: View {
 
             // MARK: 历史与关注
             Section {
-                Toggle("记录观看历史", isOn: $settings.data.historyEnabled)
-                Picker("历史保留条数", selection: $settings.data.historyLimit) {
+                Toggle("记录观看历史", isOn: $settings.historyEnabled)
+                Picker("历史保留条数", selection: $settings.historyLimit) {
                     ForEach([50, 100, 200, 500], id: \.self) { limit in
                         Text("\(limit) 条").tag(limit)
                     }
                 }
+                .disabled(!settings.historyEnabled)
                 Button("清空观看记录与日志", role: .destructive) {
                     showClearViewingConfirm = true
                 }
@@ -110,7 +111,13 @@ struct SettingsView: View {
             }
 
             Section("隐私与诊断") {
-                Toggle("记录本地诊断日志", isOn: $settings.data.diagnosticsEnabled)
+                Toggle("记录本地诊断日志", isOn: $settings.diagnosticsEnabled)
+                let logFile = LiveDiagnostics.directory.appendingPathComponent("playback.log")
+                if FileManager.default.fileExists(atPath: logFile.path) {
+                    ShareLink(item: logFile) {
+                        Label("分享诊断日志", systemImage: "square.and.arrow.up")
+                    }
+                }
                 Text("默认关闭。开启后在本机记录房间号、时间和播放状态，最多约 8 MB。分享前请检查内容。历史开关同时控制录像续播记录；清理保留关注，并删除本机分享临时文件。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -123,7 +130,7 @@ struct SettingsView: View {
         } message: { Text(privacyError ?? "") }
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: settings.data.historyLimit) { _, limit in
+        .onChange(of: settings.historyLimit) { _, limit in
             // 调小上限立即生效，而不是等下一次写入才裁剪
             library.trimHistory(to: limit)
         }
@@ -187,6 +194,8 @@ struct SettingsView: View {
             }
             .font(.callout)
             Slider(value: value, in: range, step: step)
+                .accessibilityLabel(title)
+                .accessibilityValue(display)
         }
     }
 }

@@ -57,11 +57,14 @@ final class PiPCompositeSource {
             // The original inline video stays in front; AVKit mirrors this source.
             parent.insertSublayer(layer, at: 0)
         }
-        guard layer.superlayer != nil, let lastFrame else { pump.submit(nil, generation: token); return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.frame = layer.superlayer?.bounds ?? .zero
-        CATransaction.commit()
+        guard let superlayer = layer.superlayer, let lastFrame else { pump.submit(nil, generation: token); return }
+        let targetBounds = superlayer.bounds
+        if layer.frame != targetBounds {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.frame = targetBounds
+            CATransaction.commit()
+        }
         let now = CACurrentMediaTime()
         let (mediaTime, rate) = playbackTime?() ?? (CMTime(seconds: now, preferredTimescale: 60_000), 1)
         guard mediaTime.isNumeric, rate.isFinite else { pump.submit(nil, generation: token); return }

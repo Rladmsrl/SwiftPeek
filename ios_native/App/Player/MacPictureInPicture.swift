@@ -40,7 +40,10 @@ final class PiPController {
                            guard let self else { return }
                            if self.player?.isActive == true { self.onRequestPause?() }
                            else { self.onRequestPlay?() }
-                       }, snapshot: { [weak self] in self?.danmakuSnapshot?() ?? PiPDanmakuSnapshot() })
+                       },
+                       isMuted: { [weak player] in player?.isMuted == true },
+                       toggleMute: { [weak player] in player?.isMuted.toggle() },
+                       snapshot: { [weak self] in self?.danmakuSnapshot?() ?? PiPDanmakuSnapshot() })
     }
 
     func stop() { floating.stop() }
@@ -54,6 +57,10 @@ final class PiPController {
         onRequestPause = nil
         onRequestRestore = nil
         onStateChange = nil
+    }
+
+    isolated deinit {
+        floating.stop()
     }
 }
 

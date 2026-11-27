@@ -2,6 +2,36 @@ import Foundation
 import Observation
 import SimpleLiveKit
 
+/// 同一录像会话内共享弹幕窗口缓存，避免 `ReplayDanmakuFeed` 与 `ReplayDanmakuHeat`
+/// 对相同时间窗口重复请求 `getBarrageList`。
+actor ReplayDanmakuCache {
+    private let loader: @Sendable (Int) async throws -> DouyuReplayDanmakuBatch
+    private var cached: [Int: DouyuReplayDanmakuBatch] = [:]
+    private var inFlight: [Int: Task<DouyuReplayDanmakuBatch, Error>] = [:]
+
+    init(load: @escaping @Sendable (Int) async throws -> DouyuReplayDanmakuBatch) {
+        self.loader = load
+    }
+
+    func batch(from start: Int) async throws -> DouyuReplayDanmakuBatch {
+        try Task.checkCancellation()
+        if let hit = cached[start] { return hit }
+        if let existing = inFlight[start] { return try await existing.value }
+        let loader = self.loader
+        let task = Task { try await loader(start) }
+        inFlight[start] = task
+        do {
+            let value = try await task.value
+            inFlight[start] = nil
+            if cached.count < 120 { cached[start] = value }
+            return value
+        } catch {
+            inFlight[start] = nil
+            throw error
+        }
+    }
+}
+
 /// 按录像播放进度投放弹幕。
 ///
 /// 弹幕按时间窗口分批拉取，只维护一段连续的已加载区间：
@@ -207,7 +237,8 @@ final class ReplayDanmakuHeat {
         task = Task { [weak self] in
             var counts = [Int](repeating: 0, count: Self.binCount)
             var start = 0
-            for _ in 0..<maxRequests {
+            var dirty = false
+            for step in 0..<maxRequests {
                 guard !Task.isCancelled,
                       let batch = try? await load(start) else { return }
                 for item in batch.items {
@@ -215,10 +246,18 @@ final class ReplayDanmakuHeat {
                     counts[bin] += 1
                 }
                 guard let self, !Task.isCancelled else { return }
-                self.bins = Self.normalize(counts)
+                dirty = true
+                // 首批立即出图，之后每 4 批合并发布一次，收尾时再发布一次，避免 40 次全视图重绘
+                if step == 0 || (step + 1) % 4 == 0 || batch.nextStart == nil {
+                    self.bins = Self.normalize(counts)
+                    dirty = false
+                }
                 guard let next = batch.nextStart else { self.isComplete = true; return }
                 start = next
                 try? await Task.sleep(for: .milliseconds(250))
+            }
+            if dirty, let self, !Task.isCancelled {
+                self.bins = Self.normalize(counts)
             }
         }
     }

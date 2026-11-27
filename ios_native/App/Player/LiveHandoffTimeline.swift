@@ -25,7 +25,8 @@ enum LiveHandoffTimeline {
     /// for the live edge. Returns nil when the timelines cannot be aligned.
     static func spliceCut(lastVideo: UInt32?, previousBase: UInt32?, replacementStart: UInt32?, replacementEnd: UInt32?) -> UInt32? {
         guard let lastVideo, let previousBase, let replacementStart, let replacementEnd,
-              Int64(previousBase) > maximumSpliceOverlapMS else { return nil }
+              Int64(previousBase) > maximumSpliceOverlapMS,
+              replacementStart >= previousBase else { return nil }
         let lead = Int64(replacementStart) - Int64(lastVideo)
         guard lead <= maximumSpliceGapMS, lead >= -maximumSpliceOverlapMS,
               Int64(replacementEnd) - Int64(lastVideo) >= minimumSplicePlayableMS else { return nil }

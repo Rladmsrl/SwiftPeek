@@ -9,11 +9,13 @@ import AVFAudio
 final class PlaybackAudioSession {
     static let shared = PlaybackAudioSession()
     private(set) var owners: Set<UUID> = []
+    private var isActive = false
     private let activate: () throws -> Void
     private let deactivate: () throws -> Void
     private let setSampleRate: (Double) throws -> Void
     #if os(iOS)
     private struct Listener {
+        let onInterruptionBegan: () -> Void
         let onInterruptionEnded: () -> Void
         let onRouteLost: () -> Void
     }
@@ -46,11 +48,16 @@ final class PlaybackAudioSession {
         #if os(iOS)
         installSystemObserversIfNeeded()
         #endif
-        guard !owners.contains(owner) else { return }
-        if owners.isEmpty {
-            do { try activate() } catch { return }
+        let inserted = owners.insert(owner).inserted
+        guard inserted || !isActive else { return }
+        if !isActive {
+            do {
+                try activate()
+                isActive = true
+            } catch {
+                // 保持 owner 登记（例如来电中断期间起播），待系统中断结束且允许恢复时自动激活。
+            }
         }
-        owners.insert(owner)
     }
 
     func release(_ owner: UUID) {
@@ -58,7 +65,10 @@ final class PlaybackAudioSession {
         listeners.removeValue(forKey: owner)
         #endif
         guard owners.remove(owner) != nil, owners.isEmpty else { return }
-        try? deactivate()
+        if isActive {
+            try? deactivate()
+            isActive = false
+        }
     }
 
     func preferSampleRate(_ rate: Double, owner: UUID) {
@@ -70,9 +80,18 @@ final class PlaybackAudioSession {
     #if os(iOS)
     /// 自研音频渲染器（AVSampleBufferAudioRenderer）不会自动响应来电中断或耳机拔出；
     /// 在此统一监听系统通知，恢复会话后回调渲染器重对齐，耳机拔出时通知播放器静音/暂停。
-    func register(owner: UUID, onInterruptionEnded: @escaping () -> Void, onRouteLost: @escaping () -> Void) {
+    func register(
+        owner: UUID,
+        onInterruptionBegan: @escaping () -> Void = {},
+        onInterruptionEnded: @escaping () -> Void,
+        onRouteLost: @escaping () -> Void
+    ) {
         installSystemObserversIfNeeded()
-        listeners[owner] = Listener(onInterruptionEnded: onInterruptionEnded, onRouteLost: onRouteLost)
+        listeners[owner] = Listener(
+            onInterruptionBegan: onInterruptionBegan,
+            onInterruptionEnded: onInterruptionEnded,
+            onRouteLost: onRouteLost
+        )
     }
 
     private func installSystemObserversIfNeeded() {
@@ -87,11 +106,18 @@ final class PlaybackAudioSession {
                 MainActor.assumeIsolated {
                     guard let self, let rawType,
                           let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-                    guard type == .ended, !self.owners.isEmpty else { return }
-                    let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                    if options.contains(.shouldResume) || !self.owners.isEmpty {
-                        try? self.activate()
+                    switch type {
+                    case .began:
+                        self.isActive = false
+                        for listener in Array(self.listeners.values) { listener.onInterruptionBegan() }
+                    case .ended:
+                        guard !self.owners.isEmpty else { return }
+                        let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                        guard options.contains(.shouldResume) else { return }
+                        if (try? self.activate()) != nil { self.isActive = true }
                         for listener in Array(self.listeners.values) { listener.onInterruptionEnded() }
+                    @unknown default:
+                        break
                     }
                 }
             },

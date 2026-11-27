@@ -49,9 +49,13 @@ final class RemoteImageCache: @unchecked Sendable {
     private var inFlight: [RemoteImageKey: Flight] = [:]
 
     private final class Flight {
+        let id: UUID
         let task: Task<CGImage, Error>
         var waiters = 0
-        init(task: Task<CGImage, Error>) { self.task = task }
+        init(id: UUID, task: Task<CGImage, Error>) {
+            self.id = id
+            self.task = task
+        }
     }
 
     init() {
@@ -69,17 +73,27 @@ final class RemoteImageCache: @unchecked Sendable {
     /// 在调用方之外的执行器上下载与解码，不占主线程；相同 key 的并发请求合并为一次。
     func image(for key: RemoteImageKey) async throws -> CGImage {
         if let hit = cached(key) { return hit }
-        let flight: Flight
-        flightLock.lock()
-        if let existing = inFlight[key] {
-            existing.waiters += 1
-            flight = existing
-            flightLock.unlock()
-        } else {
+        let flight = acquireFlight(for: key)
+        return try await withTaskCancellationHandler {
+            let image = try await flight.task.value
+            try Task.checkCancellation()
+            return image
+        } onCancel: {
+            self.leaveFlight(for: key, flight: flight)
+        }
+    }
+
+    private func acquireFlight(for key: RemoteImageKey) -> Flight {
+        flightLock.withLock {
+            if let existing = inFlight[key] {
+                existing.waiters += 1
+                return existing
+            }
             let session = self.session
             let images = self.images
+            let flightID = UUID()
             let createdTask = Task<CGImage, Error> { [weak self] in
-                defer { self?.finishFlight(for: key) }
+                defer { self?.finishFlight(for: key, id: flightID) }
                 let (data, response) = try await session.data(from: key.url)
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     throw URLError(.badServerResponse)
@@ -91,24 +105,18 @@ final class RemoteImageCache: @unchecked Sendable {
                 images.setObject(image, forKey: key.name as NSString, cost: image.bytesPerRow * image.height)
                 return image
             }
-            let created = Flight(task: createdTask)
+            let created = Flight(id: flightID, task: createdTask)
             created.waiters = 1
             inFlight[key] = created
-            flight = created
-            flightLock.unlock()
-        }
-        return try await withTaskCancellationHandler {
-            let image = try await flight.task.value
-            try Task.checkCancellation()
-            return image
-        } onCancel: {
-            self.leaveFlight(for: key, flight: flight)
+            return created
         }
     }
 
-    private func finishFlight(for key: RemoteImageKey) {
+    private func finishFlight(for key: RemoteImageKey, id: UUID) {
         flightLock.lock()
-        inFlight.removeValue(forKey: key)
+        if inFlight[key]?.id == id {
+            inFlight.removeValue(forKey: key)
+        }
         flightLock.unlock()
     }
 
@@ -149,7 +157,8 @@ struct RemoteImage<Content: View, Placeholder: View>: View {
     private struct Loaded { let url: String; let image: CGImage }
     @State private var loaded: Loaded?
     @State private var failedURL: String?
-    @State private var points: CGFloat = 0
+    /// 直接按 64px 档位量化存储，窗口逐像素缩放时不再触发无意义视图重绘
+    @State private var bucketPixels = 0
     @Environment(\.displayScale) private var displayScale
 
     init(url: String, animation: Animation? = nil,
@@ -162,14 +171,14 @@ struct RemoteImage<Content: View, Placeholder: View>: View {
     }
 
     private var key: RemoteImageKey? {
-        guard points > 0, let parsed = URL(string: url), parsed.scheme != nil else { return nil }
-        let pixels = max(64, Int((points * displayScale / 64).rounded(.up)) * 64)
-        return RemoteImageKey(url: parsed, pixels: pixels)
+        guard bucketPixels > 0, let parsed = URL(string: url), parsed.scheme != nil else { return nil }
+        return RemoteImageKey(url: parsed, pixels: bucketPixels)
     }
 
     var body: some View {
         let key = key
         let image = key.flatMap(RemoteImageCache.shared.cached) ?? (loaded?.url == url ? loaded?.image : nil)
+        let scale = displayScale
         ZStack {
             if let image {
                 content(Image(decorative: image, scale: displayScale)).transition(.opacity)
@@ -178,7 +187,11 @@ struct RemoteImage<Content: View, Placeholder: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onGeometryChange(for: CGFloat.self) { max($0.size.width, $0.size.height) } action: { points = $0 }
+        .onGeometryChange(for: Int.self) { proxy in
+            let side = max(proxy.size.width, proxy.size.height)
+            guard side > 0 else { return 0 }
+            return max(64, Int((side * scale / 64).rounded(.up)) * 64)
+        } action: { bucketPixels = $0 }
         .task(id: key) {
             guard let key else { return }
             if let hit = RemoteImageCache.shared.cached(key) {
@@ -303,7 +316,7 @@ struct RoomCard: View {
                 Text(room.userName).lineLimit(1)
                 Spacer(minLength: 4)
                 if let watchedAt {
-                    Text(watchedAt, style: .relative).lineLimit(1)
+                    Text(watchedAt.formatted(.relative(presentation: .named))).lineLimit(1)
                 } else if settings.showHotBadge, room.online > 0 {
                     Label(Theme.formatHot(room.online), systemImage: "flame")
                         .labelStyle(CompactLabelStyle())
@@ -404,7 +417,7 @@ struct LiveDot: View {
             .onAppear { syncPulse() }
             .onDisappear { pulsing = false }
             .onChange(of: shouldPulse) { syncPulse() }
-            .accessibilityLabel("直播中")
+            .accessibilityHidden(true)
     }
 
     private func syncPulse() {
@@ -426,14 +439,6 @@ struct FollowButton: View {
     let action: () -> Void
 
     var body: some View {
-        if isFollowed {
-            button.buttonStyle(.glass)
-        } else {
-            button.buttonStyle(.glassProminent).tint(Theme.accent)
-        }
-    }
-
-    private var button: some View {
         Button(action: action) {
             Label(isFollowed ? "已关注" : "关注", systemImage: isFollowed ? "heart.fill" : "heart")
                 .symbolEffect(.bounce, value: isFollowed)
@@ -442,8 +447,18 @@ struct FollowButton: View {
                 .fixedSize()
                 #if os(iOS)
                 .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 34)
+                #else
+                .font(.system(size: 12.5, weight: .semibold))
+                .padding(.horizontal, 12)
+                .frame(minHeight: 28)
                 #endif
+                .foregroundStyle(isFollowed ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+                .contentShape(.capsule)
         }
+        .buttonStyle(.plain)
+        .glassEffect(isFollowed ? .regular.interactive() : .regular.tint(Theme.accent).interactive(), in: .capsule)
         .accessibilityLabel(isFollowed ? "取消关注" : "关注")
     }
 }
@@ -469,6 +484,7 @@ struct AnchorRow: View {
             Spacer(minLength: 0)
         }
         .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -485,17 +501,31 @@ extension View {
 private struct ReturningRefresh: ViewModifier {
     let refresh: @MainActor () async -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @State private var task: Task<Void, Never>?
+    @State private var lastTriggeredAt = Date.distantPast
 
     func body(content: Content) -> some View {
         content
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await refresh() } }
+                if phase == .active { trigger() }
             }
             #if os(macOS)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                Task { await refresh() }
+                trigger()
             }
             #endif
+            .onDisappear {
+                task?.cancel()
+                task = nil
+            }
+    }
+
+    private func trigger() {
+        let now = Date()
+        guard now.timeIntervalSince(lastTriggeredAt) >= 1 else { return }
+        lastTriggeredAt = now
+        task?.cancel()
+        task = Task { await refresh() }
     }
 }
 
@@ -514,39 +544,48 @@ struct ChipBar<ID: Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 2) {
-                    ForEach(items) { item in
-                        let selected = item.id == selection
-                        Button {
-                            withAnimation(reduceMotion ? nil : Theme.snap) { selection = item.id }
-                        } label: {
-                            Text(item.title)
-                                .font(Self.font)
-                                .foregroundStyle(selected ? Theme.accent : .secondary)
-                                .padding(.horizontal, Self.height * 0.42)
-                                .frame(height: Self.height)
-                                .contentShape(.capsule)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 2) {
+                        ForEach(items) { item in
+                            let selected = item.id == selection
+                            Button {
+                                withAnimation(reduceMotion ? nil : Theme.snap) { selection = item.id }
+                            } label: {
+                                Text(item.title)
+                                    .font(Self.font)
+                                    .foregroundStyle(selected ? Theme.accent : .secondary)
+                                    .padding(.horizontal, Self.height * 0.42)
+                                    .frame(height: Self.height)
+                                    .contentShape(.capsule)
+                            }
+                            .id(item.id)
+                            .buttonStyle(.plain)
+                            .glassEffect(selected ? .regular.tint(Theme.accent.opacity(0.1)).interactive() : .identity,
+                                         in: .capsule)
+                            .glassEffectID(selected ? "selection" : "chip-\(String(describing: item.id))", in: glass)
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
                         }
-                        .buttonStyle(.plain)
-                        .glassEffect(selected ? .regular.tint(Theme.accent.opacity(0.1)).interactive() : .identity,
-                                     in: .capsule)
-                        .glassEffectID(selected ? "selection" : "chip-\(String(describing: item.id))", in: glass)
-                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: selection) { _, newSelection in
+                guard let newSelection else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo(newSelection, anchor: .center)
+                }
             }
         }
-        .scrollIndicators(.hidden)
     }
 
     #if os(macOS)
     private static var height: CGFloat { 32 }
     private static var font: Font { .system(size: 13, weight: .medium) }
     #else
-    private static var height: CGFloat { 40 }
+    private static var height: CGFloat { 44 }
     private static var font: Font { .subheadline.weight(.medium) }
     #endif
 }
@@ -560,8 +599,10 @@ struct CategoryTile: View {
 
     /// 分类图标大多按浅底设计；深色模式下用一块浅色底板，深色透明 logo 才看得见
     private var plate: Color {
-        if highlighted { return Theme.accentSoft }
-        return colorScheme == .dark ? Color(white: 0.86) : Theme.softFill
+        if colorScheme == .dark {
+            return highlighted ? Color(white: 0.94) : Color(white: 0.86)
+        }
+        return highlighted ? Theme.accentSoft : Theme.softFill
     }
 
     var body: some View {
@@ -573,10 +614,16 @@ struct CategoryTile: View {
             } placeholder: { _ in
                 Image(systemName: "gamecontroller")
                     .font(.system(size: 20, weight: .light))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.45) : Color.secondary)
             }
             .frame(width: Self.icon, height: Self.icon)
             .background(plate, in: .rect(cornerRadius: 14))
+            .overlay {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(Theme.accent.opacity(0.75), lineWidth: 1.5)
+                }
+            }
             .scaleEffect(highlighted && !reduceMotion ? 1.05 : 1)
             .animation(reduceMotion ? nil : Theme.snap, value: highlighted)
 
@@ -588,6 +635,7 @@ struct CategoryTile: View {
         }
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 
     #if os(macOS)
@@ -597,6 +645,28 @@ struct CategoryTile: View {
     private static let icon: CGFloat = 60
     private static let font = Font.footnote
     #endif
+}
+
+extension LiveMessageColor {
+    /// 列表弹幕前景色：深色模式下保留原色，浅色模式下把白色转为 `.primary` 并压低亮色亮度保证 WCAG 可读性。
+    func listForeground(for colorScheme: ColorScheme) -> Color {
+        let nr = Double(r) / 255
+        let ng = Double(g) / 255
+        let nb = Double(b) / 255
+        if r >= 240 && g >= 240 && b >= 240 {
+            return .primary
+        }
+        guard colorScheme == .light else {
+            return Color(red: nr, green: ng, blue: nb)
+        }
+        // 计算相对亮度；在白底上太亮的颜色按比例压暗，保持色相同时保证可读对比度
+        let luminance = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+        if luminance > 0.42 {
+            let factor = 0.42 / luminance
+            return Color(red: nr * factor, green: ng * factor, blue: nb * factor)
+        }
+        return Color(red: nr, green: ng, blue: nb)
+    }
 }
 
 // MARK: - 高频数据

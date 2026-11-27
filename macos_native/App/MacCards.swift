@@ -1,3 +1,4 @@
+import AppKit
 import SimpleLiveKit
 import SwiftUI
 
@@ -67,7 +68,9 @@ struct MacFollowTile: View {
 struct MacRoomGrid: View {
     let rooms: [LiveRoomItem]
     let phase: LoadPhase
+    var isLoadingMore = false
     let open: (String) -> Void
+    var openReplays: ((String) -> Void)?
     let retry: () -> Void
     var loadMore: ((LiveRoomItem) async -> Void)?
 
@@ -77,8 +80,20 @@ struct MacRoomGrid: View {
             LazyVGrid(columns: MacDesign.columns, spacing: 28) {
                 ForEach(rooms) { room in
                     MacRoomCard(room: room) { open(room.roomID) }
+                        .contextMenu {
+                            if let openReplays {
+                                Button("查看录像") { openReplays(room.roomID) }
+                            }
+                            Button("复制房间号") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(room.roomID, forType: .string)
+                            }
+                        }
                         .task { await loadMore?(room) }
                 }
+            }
+            if isLoadingMore {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 4)
             }
         }
     }

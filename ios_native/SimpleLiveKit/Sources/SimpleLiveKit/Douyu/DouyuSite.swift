@@ -68,6 +68,9 @@ public struct DouyuSite: LiveSite {
 
     public func categories() async throws -> [LiveCategory] {
         let result = try await http.getJSON("https://m.douyu.com/api/cate/list")
+        if result["code"].exists && result["code"].intValue != 0 {
+            throw LiveCoreError(result["msg"].string ?? "获取斗鱼分类失败")
+        }
         let subCategories = result["data"]["cate2Info"].array
 
         var categories: [LiveCategory] = []
@@ -80,7 +83,7 @@ public struct DouyuSite: LiveSite {
                         id: $0["cate2Id"].stringValue,
                         name: $0["cate2Name"].stringValue,
                         parentID: parentID,
-                        pic: $0["icon"].string
+                        pic: $0["icon"].string.map(Self.normalizeImageURL)
                     )
                 }
             categories.append(
@@ -95,6 +98,9 @@ public struct DouyuSite: LiveSite {
         let result = try await http.getJSON(
             "https://www.douyu.com/gapi/rkc/directory/mixList/2_\(category.id)/\(page)"
         )
+        if result["code"].exists && result["code"].intValue != 0 {
+            throw LiveCoreError(result["msg"].string ?? "获取分类直播间失败")
+        }
         return Self.parseRoomList(result, page: page)
     }
 
@@ -102,6 +108,9 @@ public struct DouyuSite: LiveSite {
         let result = try await http.getJSON(
             "https://www.douyu.com/japi/weblist/apinc/allpage/6/\(page)"
         )
+        if result["code"].exists && result["code"].intValue != 0 {
+            throw LiveCoreError(result["msg"].string ?? "获取推荐直播间失败")
+        }
         return Self.parseRoomList(result, page: page)
     }
 
@@ -113,7 +122,7 @@ public struct DouyuSite: LiveSite {
                 LiveRoomItem(
                     roomID: item["rid"].stringValue,
                     title: Self.htmlUnescape(item["rn"].stringValue),
-                    cover: item["rs16"].stringValue,
+                    cover: Self.normalizeImageURL(item["rs16"].stringValue),
                     userName: item["nn"].stringValue,
                     online: item["ol"].intValue,
                     status: Self.parseListRoomStatus(item)
@@ -122,7 +131,7 @@ public struct DouyuSite: LiveSite {
         }
         // 推荐接口的 pgcnt 恒为 0，翻到没有房间的页为止；分类接口给出真实页数。
         let pageCount = result["data"]["pgcnt"].intValue
-        let hasMore = pageCount > 0 ? page < pageCount : !result["data"]["rl"].array.isEmpty
+        let hasMore = pageCount > 0 ? page < pageCount : !items.isEmpty
         return LiveCategoryResult(hasMore: hasMore, items: items)
     }
 
@@ -168,14 +177,13 @@ public struct DouyuSite: LiveSite {
         let state = try Self.parseRoomState(room)
 
         let canonicalID = room["room_id"].string ?? roomID
-        // 字母靓号（如 douyu.com/yjj）无法通过纯数字签名校验，必须用 betard 返回的规范数字房间号；
-        // 数字短号/别名房保留原号，与 homeH5Enc 约定保持一致。
+        // 字母靓号（如 douyu.com/yjj）拉取签名脚本时需用规范房间号；数字短号保留原号拉脚本。
+        // 但 `ub98484234` 签名入参必须与 `getH5Play/<canonicalID>` 一致，否则数字短号验签失败。
         let signRoomID = (!roomID.isEmpty && roomID.allSatisfy({ $0.isASCII && $0.isNumber })) ? roomID : canonicalID
 
-        // 开播时间与签名脚本可以并发取，减少首屏等待
-        async let showTimeTask = fetchShowTime(signRoomID)
+        // 开播时间与签名脚本并发取；先等必需的签名脚本，失败立即取消可选开播时间，避免拖慢进房。
+        async let showTimeTask = fetchShowTime(canonicalID)
         async let roomJSTask = fetchSignScript(signRoomID)
-        let showTime = try? await showTimeTask
         let roomJS = try await roomJSTask
         await Self.signScripts.store(roomJS, for: signRoomID)
 
@@ -183,17 +191,18 @@ public struct DouyuSite: LiveSite {
         let signedAt = Date()
         let signArgs = try await Self.computeSign(
             roomJS: roomJS,
-            roomID: signRoomID,
+            roomID: canonicalID,
             timestamp: Int(signedAt.timeIntervalSince1970)
         )
+        let showTime = try? await showTimeTask
         let isLoop = state.isRecord
 
         return LiveRoomDetail(
             roomID: canonicalID,
             title: Self.htmlUnescape(room["room_name"].stringValue),
-            cover: room["room_pic"].stringValue,
+            cover: Self.normalizeImageURL(room["room_pic"].stringValue),
             userName: room["owner_name"].stringValue,
-            userAvatar: room["owner_avatar"].stringValue,
+            userAvatar: Self.normalizeImageURL(room["owner_avatar"].stringValue),
             online: room["room_biz_all"]["hot"].intValue,
             introduction: room["show_details"].string,
             notice: nil,
@@ -220,9 +229,9 @@ public struct DouyuSite: LiveSite {
         return LiveRoomBrief(
             roomID: room["room_id"].string ?? roomID,
             title: Self.htmlUnescape(room["room_name"].stringValue),
-            cover: room["room_pic"].stringValue,
+            cover: Self.normalizeImageURL(room["room_pic"].stringValue),
             userName: room["owner_name"].stringValue,
-            userAvatar: room["owner_avatar"].stringValue,
+            userAvatar: Self.normalizeImageURL(room["owner_avatar"].stringValue),
             online: room["room_biz_all"]["hot"].intValue,
             isLiving: state.isLiving,
             isRecord: isLoop
@@ -298,7 +307,7 @@ public struct DouyuSite: LiveSite {
         guard let payload = detail.payload as? DouyuRoomPayload else {
             throw LiveCoreError("斗鱼房间载荷缺失，无法获取清晰度")
         }
-        var signing = try await freshSignArgs(payload)
+        var signing = try await freshSignArgs(payload, canonicalRoomID: detail.roomID)
         func request(_ signArgs: String) async throws -> JSON {
             try await http.postForm(
                 "https://www.douyu.com/lapi/live/getH5Play/\(detail.roomID)",
@@ -308,7 +317,7 @@ public struct DouyuSite: LiveSite {
         }
         var result = try await request(signing.args)
         if result["error"].intValue != 0, signing.cachedScript {
-            signing = try await freshSignArgs(payload, refreshScript: true)
+            signing = try await freshSignArgs(payload, canonicalRoomID: detail.roomID, refreshScript: true)
             result = try await request(signing.args)
         }
         if result["error"].intValue != 0 {
@@ -347,17 +356,21 @@ public struct DouyuSite: LiveSite {
         let requested = lineIDs.filter(qualityPayload.cdns.contains)
         let cdns = requested.isEmpty ? qualityPayload.cdns : requested
 
-        var signing = try await freshSignArgs(roomPayload)
+        try Task.checkCancellation()
+        var signing = try await freshSignArgs(roomPayload, canonicalRoomID: detail.roomID)
         var lines = await resolveLines(cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
+        try Task.checkCancellation()
         // 缓存的签名脚本可能已被斗鱼轮换，全部失败时重新拉一次脚本。
         if lines.urls.isEmpty, signing.cachedScript {
-            signing = try await freshSignArgs(roomPayload, refreshScript: true)
+            signing = try await freshSignArgs(roomPayload, canonicalRoomID: detail.roomID, refreshScript: true)
             lines = await resolveLines(cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
+            try Task.checkCancellation()
         }
         // 指定线路本身坏了时，退回全部线路，让调用方换到能用的那条。
         if lines.urls.isEmpty, cdns.count < qualityPayload.cdns.count {
-            signing = try await freshSignArgs(roomPayload)
+            signing = try await freshSignArgs(roomPayload, canonicalRoomID: detail.roomID)
             lines = await resolveLines(qualityPayload.cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
+            try Task.checkCancellation()
         }
         guard !lines.urls.isEmpty else {
             throw LiveCoreError("未取到可用线路：\(lines.lastError ?? "全部 CDN 返回空")")
@@ -443,10 +456,14 @@ public struct DouyuSite: LiveSite {
 
     /// 进房瞬间的签名直接复用；超过窗口就用缓存的签名脚本重新签名，
     /// 在后台线程执行。脚本按房间缓存，省掉每次换流前的一次往返。
-    private func freshSignArgs(_ payload: DouyuRoomPayload, refreshScript: Bool = false) async throws
-        -> (args: String, cachedScript: Bool) {
+    private func freshSignArgs(
+        _ payload: DouyuRoomPayload,
+        canonicalRoomID: String,
+        refreshScript: Bool = false
+    ) async throws -> (args: String, cachedScript: Bool) {
+        try Task.checkCancellation()
         let age = Date().timeIntervalSince(payload.signedAt)
-        LiveDiagnostics.record("douyu.signature", roomID: payload.signRoomID, fields: [
+        LiveDiagnostics.record("douyu.signature", roomID: canonicalRoomID, fields: [
             "ageSeconds": String(Int(age)),
             "renew": String(age >= Self.signReuseWindow || refreshScript),
         ])
@@ -454,21 +471,28 @@ public struct DouyuSite: LiveSite {
             return (payload.signArgs, false)
         }
         if !refreshScript, let cached = await Self.signScripts.script(for: payload.signRoomID) {
-            return (try await Self.computeSign(roomJS: cached, roomID: payload.signRoomID), true)
+            return (try await Self.computeSign(roomJS: cached, roomID: canonicalRoomID), true)
         }
         let roomJS = try await fetchSignScript(payload.signRoomID)
         await Self.signScripts.store(roomJS, for: payload.signRoomID)
-        return (try await Self.computeSign(roomJS: roomJS, roomID: payload.signRoomID), false)
+        return (try await Self.computeSign(roomJS: roomJS, roomID: canonicalRoomID), false)
     }
 
     private static let signScripts = DouyuSignScriptCache()
 
     /// JavaScriptCore 会占住调用线程。从主 actor 进来时必须挪走，否则进房卡界面。
     private static func computeSign(roomJS: String, roomID: String, timestamp: Int? = nil) async throws -> String {
+        try Task.checkCancellation()
         let stamp = timestamp ?? Int(Date().timeIntervalSince1970)
-        return try await Task.detached(priority: .userInitiated) {
-            try DouyuSign.sign(roomJS: roomJS, roomID: roomID, timestamp: stamp)
-        }.value
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try DouyuSign.sign(roomJS: roomJS, roomID: roomID, timestamp: stamp)
+        }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     private func fetchStreamURL(
@@ -517,13 +541,13 @@ public struct DouyuSite: LiveSite {
             LiveRoomItem(
                 roomID: $0["rid"].stringValue,
                 title: Self.htmlUnescape($0["roomName"].stringValue),
-                cover: $0["roomSrc"].stringValue,
+                cover: Self.normalizeImageURL($0["roomSrc"].stringValue),
                 userName: $0["nickName"].stringValue,
                 online: Self.parseHotNumber($0["hot"].stringValue),
                 status: Self.parseSearchRoomStatus($0)
             )
         }
-        return LiveSearchRoomResult(hasMore: !list.isEmpty, items: items)
+        return LiveSearchRoomResult(hasMore: list.count >= 20, items: items)
     }
 
     public func searchAnchors(_ keyword: String, page: Int = 1) async throws -> LiveSearchAnchorResult {
@@ -540,21 +564,30 @@ public struct DouyuSite: LiveSite {
             let info = item["anchorInfo"]
             return LiveAnchorItem(
                 roomID: info["rid"].stringValue,
-                avatar: info["avatar"].stringValue,
+                avatar: Self.normalizeImageURL(info["avatar"].stringValue),
                 userName: info["nickName"].stringValue,
                 status: Self.parseAnchorStatus(info)
             )
         }
-        return LiveSearchAnchorResult(hasMore: !list.isEmpty, items: items)
+        return LiveSearchAnchorResult(hasMore: list.count >= 20, items: items)
     }
 
     // MARK: - 工具
 
-    /// 解析「12.3万」这类热度文本，无法解析时返回 -999（沿用 Dart 版约定）
+    /// 补全斗鱼接口偶发返回的协议相对图片地址（`//...` → `https://...`）
+    static func normalizeImageURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("//") { return "https:" + trimmed }
+        return trimmed
+    }
+
+    /// 解析「12.3万」这类热度文本，无法解析或越界时返回 -999（沿用 Dart 版约定）
     static func parseHotNumber(_ raw: String) -> Int {
         let trimmed = raw.replacingOccurrences(of: "万", with: "")
-        guard let value = Double(trimmed) else { return -999 }
-        return Int((raw.contains("万") ? value * 10_000 : value).rounded())
+        guard let value = Double(trimmed), value.isFinite else { return -999 }
+        let scaled = (raw.contains("万") ? value * 10_000 : value).rounded()
+        guard scaled.isFinite, scaled >= Double(Int.min), scaled < Double(Int.max) else { return -999 }
+        return Int(scaled)
     }
 
     /// rtmp_live 中的 `&` 被转义为 `&amp;`，必须还原否则查询参数失效

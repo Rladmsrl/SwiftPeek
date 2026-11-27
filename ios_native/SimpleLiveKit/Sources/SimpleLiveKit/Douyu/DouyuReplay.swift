@@ -292,13 +292,20 @@ public struct DouyuReplayService: Sendable {
     }
 
     private func qualities(hashID: String, pointID: String, html: String) async throws -> [DouyuReplayQuality] {
+        try Task.checkCancellation()
         guard let script = Self.extractSignScript(html: html) else {
             throw LiveCoreError("录像页未包含签名脚本，接口可能已变更")
         }
         let stamp = Int(Date().timeIntervalSince1970)
-        let signArgs = try await Task.detached(priority: .userInitiated) {
-            try DouyuSign.sign(roomJS: script, roomID: pointID, timestamp: stamp)
-        }.value
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try DouyuSign.sign(roomJS: script, roomID: pointID, timestamp: stamp)
+        }
+        let signArgs = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
         let result = try await http.postForm(
             "https://v.douyu.com/wgapi/vodnc/front/stream/getStreamUrlWeb",
             body: signArgs + "&vid=\(hashID)",
@@ -356,7 +363,8 @@ public struct DouyuReplayService: Sendable {
         let items = data["list"].array.compactMap { item -> DouyuReplayDanmaku? in
             let text = item["ctt"].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, let tl = item["tl"].int else { return nil }
-            let id = item["mid"].string ?? "\(tl)-\(item["uid"].stringValue)-\(text.hashValue)"
+            let rawID = item["mid"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let id = rawID.isEmpty ? "\(tl)-\(item["uid"].stringValue)-\(text.hashValue)" : rawID
             return DouyuReplayDanmaku(
                 id: id,
                 offset: TimeInterval(tl) / 1000,
@@ -366,9 +374,10 @@ public struct DouyuReplayService: Sendable {
             )
         }
         .sorted { $0.offset < $1.offset }
-        // end_time 为 -1 或不前进时说明已到末尾，避免死循环
+        // end_time 为 -1 或不前进时说明已到末尾，避免死循环；
+        // 安静时段某窗口可能 0 条弹幕但 end_time 仍在推进，不能因 items.isEmpty 提前截断后半段。
         let end = data["end_time"].int ?? -1
-        let next = items.isEmpty || end < 0 || end <= requestedStart ? nil : end
+        let next = end < 0 || end <= requestedStart ? nil : end
         return DouyuReplayDanmakuBatch(items: items, nextStart: next)
     }
 
@@ -419,12 +428,14 @@ public struct DouyuReplayService: Sendable {
             throw LiveCoreError("录像页结构已变化，无法解析")
         }
         let tail = html[marker.upperBound...]
-        guard let roomText = extractObject(in: tail, after: "ROOM:"),
-              let room = try? JSON(data: Data(roomText.utf8)), room.exists
+        guard let roomMatch = extractObjectRange(in: tail, after: "ROOM:"),
+              let room = try? JSON(data: Data(roomMatch.text.utf8)), room.exists
         else {
             throw LiveCoreError("录像不存在或已被删除")
         }
-        let content = extractObject(in: tail, after: "content:")
+        // 只在 ROOM 对象之后搜索 content:，避免录像标题或主播名包含 "content:" 时误切对象
+        let afterRoom = tail[roomMatch.endIndex...]
+        let content = extractObject(in: afterRoom, after: "content:")
             .flatMap { try? JSON(data: Data($0.utf8)) } ?? .null
 
         let hashID = room["vid"].stringValue
@@ -435,13 +446,16 @@ public struct DouyuReplayService: Sendable {
         let start = content["start_time"].int ?? content["create_time"].intValue
         var avatar = content["authorIcon"].stringValue
         if avatar.hasPrefix("//") { avatar = "https:" + avatar }
-        let duration = room["duration"].raw as? NSNumber
+        var cover = room["pic"].string ?? content["video_pic"].stringValue
+        if cover.hasPrefix("//") { cover = "https:" + cover }
+        let roomDuration = parseFinitePositiveDouble(room["duration"])
+        let contentDuration = parseFinitePositiveDouble(content["video_duration"])
         return DouyuReplayDetail(
             hashID: hashID,
             pointID: pointID,
             title: room["name"].string ?? content["title"].stringValue,
-            cover: room["pic"].string ?? content["video_pic"].stringValue,
-            duration: duration?.doubleValue ?? (content["video_duration"].raw as? NSNumber)?.doubleValue ?? 0,
+            cover: cover,
+            duration: roomDuration ?? contentDuration ?? 0,
             authorName: room["author_name"].string ?? content["author"].stringValue,
             authorAvatar: avatar,
             upID: room["up_id"].string ?? content["up_id"].stringValue,
@@ -452,6 +466,15 @@ public struct DouyuReplayService: Sendable {
             categoryName: content["cate2_name"].stringValue,
             showID: content["show_id"].stringValue
         )
+    }
+
+    private static func parseFinitePositiveDouble(_ value: JSON) -> Double? {
+        let parsed: Double?
+        if let n = value.raw as? NSNumber { parsed = n.doubleValue }
+        else if let s = value.raw as? String { parsed = Double(s) }
+        else { parsed = nil }
+        guard let parsed, parsed.isFinite, parsed > 0 else { return nil }
+        return parsed
     }
 
     /// 签名脚本以内联 `<script>` 下发，与直播 homeH5Enc 返回的脚本同构
@@ -467,11 +490,20 @@ public struct DouyuReplayService: Sendable {
         return nil
     }
 
-    /// 从 marker 之后的第一个 `{` 开始，按括号配对截出一个完整 JSON 对象。
+    /// 从 marker 紧随的 `{` 开始，按括号配对截出一个完整 JSON 对象。
     /// `$DATA` 外层是 JS 字面量（键不带引号），只有内层对象是合法 JSON。
     static func extractObject(in text: Substring, after marker: String) -> String? {
-        guard let markerRange = text.range(of: marker),
-              let open = text[markerRange.upperBound...].firstIndex(of: "{") else { return nil }
+        extractObjectRange(in: text, after: marker)?.text
+    }
+
+    private static func extractObjectRange(in text: Substring, after marker: String) -> (text: String, endIndex: Substring.Index)? {
+        guard let markerRange = text.range(of: marker) else { return nil }
+        var open = markerRange.upperBound
+        while open < text.endIndex, text[open].isWhitespace {
+            open = text.index(after: open)
+        }
+        // 紧跟 marker 必须是 '{'，避免 content: null 越界抓到后面无关的 JSON 对象
+        guard open < text.endIndex, text[open] == "{" else { return nil }
         var depth = 0
         var inString = false
         var escaped = false
@@ -488,7 +520,10 @@ public struct DouyuReplayService: Sendable {
                 depth += 1
             } else if char == "}" {
                 depth -= 1
-                if depth == 0 { return String(text[open...index]) }
+                if depth == 0 {
+                    let next = text.index(after: index)
+                    return (String(text[open...index]), next)
+                }
             }
             index = text.index(after: index)
         }
@@ -508,7 +543,9 @@ public struct DouyuReplayService: Sendable {
         let parts = components.path.split(separator: "/").map(String.init)
         guard parts.count == 2, parts[0] == "show", isValidHashID(parts[1]) else { return nil }
         let start = components.queryItems?.first { $0.name == "t" }?.value.flatMap(TimeInterval.init)
-        return (parts[1], start.flatMap { $0 > 0 ? $0 : nil })
+        // 过滤 NaN / inf / 超大异常秒数，避免下游 Int(position) 崩溃
+        let safeStart = start.flatMap { ($0.isFinite && $0 > 0 && $0 < 86_400 * 30) ? $0 : nil }
+        return (parts[1], safeStart)
     }
 
     static func isValidHashID(_ value: String) -> Bool {

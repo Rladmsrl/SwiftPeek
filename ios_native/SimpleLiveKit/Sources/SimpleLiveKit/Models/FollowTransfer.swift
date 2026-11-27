@@ -103,7 +103,17 @@ public struct FollowTransferRoom: Codable, Sendable {
     public let title: String
     public let avatar: String
     public init(roomID: String, userName: String, title: String, avatar: String = "", site: String = "douyu") {
-        self.site = site; self.roomID = roomID; self.userName = userName; self.title = title; self.avatar = avatar
+        self.site = site
+        self.roomID = roomID
+        self.userName = userName
+        self.title = title
+        self.avatar = Self.normalizeImageURL(avatar)
+    }
+
+    fileprivate static func normalizeImageURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("//") { return "https:" + trimmed }
+        return trimmed
     }
 }
 
@@ -115,8 +125,12 @@ public struct FollowTransferHistory: Codable, Sendable {
     public let cover: String
     public let watchedAt: Date
     public init(roomID: String, userName: String, title: String, cover: String = "", watchedAt: Date, site: String = "douyu") {
-        self.site = site; self.roomID = roomID; self.userName = userName; self.title = title
-        self.cover = cover; self.watchedAt = watchedAt
+        self.site = site
+        self.roomID = roomID
+        self.userName = userName
+        self.title = title
+        self.cover = FollowTransferRoom.normalizeImageURL(cover)
+        self.watchedAt = watchedAt
     }
 }
 

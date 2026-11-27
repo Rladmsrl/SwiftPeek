@@ -164,8 +164,10 @@ struct MultiWatchView: View {
             .tint(.primary)
             Spacer()
             Menu {
-                Picker("布局", selection: $workspace.layoutMode) {
-                    ForEach(MultiWatchLayout.Mode.allCases) { Text($0.rawValue).tag($0) }
+                if workspace.rooms.count > 1 {
+                    Picker("布局", selection: $workspace.layoutMode) {
+                        ForEach(MultiWatchLayout.Mode.allCases) { Text($0.rawValue).tag($0) }
+                    }
                 }
                 Toggle("锁定当前声音", isOn: $workspace.audioLocked)
                 if let room = workspace.pipCandidate {
@@ -216,12 +218,12 @@ struct MultiWatchView: View {
 
     /// 降载提示也是玻璃，提示几秒后收起
     private func showConstrainedNotice() {
-        withAnimation { showsConstrainedNotice = true }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { showsConstrainedNotice = true }
         constrainedNoticeTask?.cancel()
         constrainedNoticeTask = Task {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
-            withAnimation { showsConstrainedNotice = false }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { showsConstrainedNotice = false }
         }
     }
 
@@ -315,7 +317,10 @@ private struct MultiWatchTile: View {
                 .accessibilityHidden(!controlsVisible)
         }
         .clipShape(.rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Theme.accent : Color.clear, lineWidth: 2))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(selected && !workspace.focused && workspace.rooms.count > 1 ? Theme.accent : Color.clear, lineWidth: 2)
+        )
         .animation(reduceMotion ? nil : Theme.snap, value: selected)
         .onChange(of: room.playback.isWorking) { _, working in
             if !working { workspace.refreshAutomaticQuality() }
@@ -386,7 +391,8 @@ private struct MultiWatchTile: View {
             withAnimation(reduceMotion ? nil : Theme.glide) { workspace.select(room.id); workspace.focused = true }
         }
         Button("听这一路", systemImage: "speaker.wave.2") { workspace.listen(room.id) }
-        Button(player.isActive || room.playback.isWorking ? "暂停" : "播放 / 重试", systemImage: player.isActive ? "pause" : "play") {
+        Button(player.isActive || room.playback.isWorking ? "暂停" : "播放 / 重试",
+               systemImage: (player.isActive || room.playback.isWorking) ? "pause" : "play") {
             room.playback.togglePlayback()
         }
         Toggle("本画面弹幕", isOn: Binding(get: { room.playback.store.isDanmakuVisible }, set: { workspace.setDanmakuVisible($0, for: room) }))
@@ -484,13 +490,18 @@ struct MultiWatchPicker: View {
                 switch source {
                 case .history:
                     Section("最近观看") {
-                        ForEach(library.history.prefix(50)) { room in row(id: room.roomID, title: room.userName) }
+                        ForEach(library.history.prefix(50)) { room in
+                            row(id: room.roomID, title: room.userName, subtitle: room.title)
+                        }
                         if library.history.isEmpty { Text("暂无历史记录，可切换关注或搜索").foregroundStyle(.secondary) }
                     }
                 case .follow:
+                    let groups = library.followGroups()
+                    let orderedFollows = groups.live + groups.looping + groups.offline + groups.unknown
                     Section("关注的主播") {
-                        ForEach(library.follows) { room in
-                            row(id: room.roomID, title: room.userName, status: library.followStatus(room.roomID))
+                        ForEach(orderedFollows) { room in
+                            row(id: room.roomID, title: room.userName, subtitle: room.title,
+                                avatar: room.avatar, status: library.followStatus(room.roomID))
                         }
                         if library.follows.isEmpty { Text("暂无关注，可切换历史或搜索").foregroundStyle(.secondary) }
                     }
@@ -499,9 +510,19 @@ struct MultiWatchPicker: View {
                         Section("房间号 / 链接") { row(id: id, title: "直播间 \(id)") }
                     }
                     Section("搜索结果") {
-                        ForEach(search.rooms) { room in row(id: room.roomID, title: room.userName) }
-                        if search.phase == .loading { ProgressView("搜索中…") }
-                        if case .failed(let error) = search.phase { Text(error).foregroundStyle(.secondary) }
+                        ForEach(search.rooms) { room in
+                            row(id: room.roomID, title: room.userName, subtitle: room.title)
+                                .task { await search.loadMoreIfNeeded(currentRoom: room) }
+                        }
+                        if search.isLoadingMore { ProgressView().frame(maxWidth: .infinity) }
+                        if search.phase == .loading && search.rooms.isEmpty { ProgressView("搜索中…") }
+                        if case .failed(let error) = search.phase {
+                            HStack {
+                                Text(error).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("重试") { search.search() }.buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
                         if search.phase == .loaded && search.rooms.isEmpty { Text("没有找到直播间") }
                         if search.phase == .idle { Text("输入主播名后搜索，也可直接粘贴房间号或斗鱼链接").foregroundStyle(.secondary) }
                     }
@@ -539,11 +560,6 @@ struct MultiWatchPicker: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }.accessibilityIdentifier("multiwatch.picker.cancel")
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("添加（\(selection.count)）", action: commit)
-                        .disabled(selection.isEmpty)
-                        .accessibilityIdentifier("multiwatch.picker.toolbarAdd")
-                }
             }
         }
     }
@@ -555,18 +571,26 @@ struct MultiWatchPicker: View {
     }
 
     /// `status` 只在关注来源提供；未刷新或其他来源不显示。
-    private func row(id: String, title: String, status: LiveRoomStatus? = nil) -> some View {
+    private func row(id: String, title: String, subtitle: String? = nil, avatar: String? = nil, status: LiveRoomStatus? = nil) -> some View {
         let playing = existing.contains { $0.id == id }
         let selected = selection.contains { $0.id == id }
+        let meta = playing
+            ? "正在播放"
+            : [status?.label, (subtitle?.isEmpty == false ? subtitle : nil), id]
+                .compactMap { $0 }
+                .joined(separator: " · ")
         return Button {
             if selected { selection.removeAll { $0.id == id } }
             else if count < 4 { selection.append(MultiWatchSelection(id: id, title: title)) }
         } label: {
-            HStack {
+            HStack(spacing: 10) {
+                if let avatar {
+                    AvatarImage(url: avatar, name: title, size: 34, live: status == .live)
+                }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).foregroundStyle(.primary)
-                    Text(playing ? "正在播放" : status.map { "\($0.label) · \(id)" } ?? id)
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(title).foregroundStyle(.primary).lineLimit(1)
+                    Text(meta)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: playing ? "play.circle.fill" : (selected ? "checkmark.circle.fill" : "plus.circle"))

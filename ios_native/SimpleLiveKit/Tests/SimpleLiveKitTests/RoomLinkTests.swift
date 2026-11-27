@@ -25,8 +25,15 @@ struct RoomLinkTests {
         "simplelive://wrong/123", "https://www.douyu.com/", "https://www.douyu.com/123/456", "",
         "   ", "simplelive://room/74751/extra", "simplelive://room/", "simplelive://room/a-b",
         "douyu:abc", "douyu:74751?from=2", "douyu://74751/extra",
+        "https://www.douyu.com/directory", "https://www.douyu.com/search", "https://www.douyu.com/member",
     ])
     func rejectsInvalid(_ input: String) { #expect(RoomLink.roomID(from: input) == nil) }
+
+    @Test("活动专题页从 rid 参数取房间号")
+    func acceptsTopicRID() {
+        #expect(RoomLink.roomID(from: "https://www.douyu.com/topic/S14?rid=288016") == "288016")
+        #expect(RoomLink.roomID(from: "https://www.douyu.com/topic/S14?rid=notdigits") == nil)
+    }
 
     @Test("不从查询参数里拼凑数字")
     func neverScrapesDigits() {

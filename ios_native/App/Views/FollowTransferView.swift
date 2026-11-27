@@ -44,7 +44,7 @@ struct FollowTransferActions: View {
             // 没有可分享的内容时不显示，空状态里只留"导入"
             if !(library.follows.isEmpty && library.history.isEmpty) {
                 Button {
-                    includeHistory = false
+                    includeHistory = library.follows.isEmpty && !library.history.isEmpty
                     sharing = true
                 } label: {
                     Label("分享关注", systemImage: "square.and.arrow.up")
@@ -63,6 +63,7 @@ struct FollowTransferActions: View {
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("完成") { sharing = false }
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     ShareLink(item: SharedFollows(document: library.exportFollows(includeHistory: includeHistory)),
                               preview: SharePreview(includeHistory ? "SwiftPeek · 关注与观看历史" : "SwiftPeek · 关注",
@@ -70,7 +71,9 @@ struct FollowTransferActions: View {
                         Label("选择接收方式", systemImage: "square.and.arrow.up")
                     }.disabled(library.follows.isEmpty && (!includeHistory || library.history.isEmpty))
                 }
-            }.padding(24)
+            }
+            .controlSize(.regular)
+            .padding(24)
             #if os(macOS)
             .frame(width: 420)
             #else
@@ -96,16 +99,17 @@ struct FollowImportPreviewView: View {
     @Environment(AppSettings.self) private var settings
     @State private var importError: String?
 
-    private var existing: Set<String> { Set(library.follows.map(\.roomID)) }
-    private var additions: [FollowTransferRoom] { preview.document.additions(existingIDs: existing) }
-    private var repeated: Int { preview.document.uniqueCount - additions.count }
-    private var historyEnabled: Bool { settings.data.historyEnabled }
-    private var historyUpdates: [FollowTransferHistory] {
-        historyEnabled ? library.historyUpdates(from: preview.document) : []
-    }
-    private var hasChanges: Bool { !additions.isEmpty || !historyUpdates.isEmpty }
-
     var body: some View {
+        let existing = Set(library.follows.map(\.roomID))
+        let additions = preview.document.additions(existingIDs: existing)
+        let repeated = preview.document.uniqueCount - additions.count
+        let historyEnabled = settings.historyEnabled
+        let historyUpdates = historyEnabled ? library.historyUpdates(from: preview.document) : []
+        let hasChanges = !additions.isEmpty || !historyUpdates.isEmpty
+        let emptyTitle = !historyUpdates.isEmpty
+            ? "关注无变化，将只合并观看历史"
+            : (preview.document.uniqueCount == 0 ? "文件中没有关注" : "这些主播已经在关注列表中")
+
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
                 Image(systemName: "heart.circle.fill").font(.system(size: 36)).foregroundStyle(Theme.accent)
@@ -149,29 +153,33 @@ struct FollowImportPreviewView: View {
             HStack {
                 Button(hasChanges ? "取消" : "完成") { transfer.pending = nil }
                     .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
                 if hasChanges {
                     Button("合并") {
                         do {
                             let merged = try library.mergeFollows(
-                                preview.document, historyLimit: historyEnabled ? settings.data.historyLimit : nil)
+                                preview.document, historyLimit: historyEnabled ? settings.historyLimit : nil)
                             transfer.didMerge(follows: merged.follows, history: merged.history)
+                            if merged.follows > 0 {
+                                Task { await library.refreshFollowStatusOnAppear() }
+                            }
                         } catch { importError = "未能保存：\(error.localizedDescription)" }
-                    }.buttonStyle(.glassProminent).tint(Theme.accent)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(Theme.accent)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
-        }.padding(24)
+        }
+        .controlSize(.regular)
+        .padding(24)
         #if os(macOS)
         .frame(width: 480, height: 500)
         #else
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         #endif
-    }
-
-    private var emptyTitle: String {
-        if !historyUpdates.isEmpty { return "关注无变化，将只合并观看历史" }
-        return preview.document.uniqueCount == 0 ? "文件中没有关注" : "这些主播已经在关注列表中"
     }
 }
 

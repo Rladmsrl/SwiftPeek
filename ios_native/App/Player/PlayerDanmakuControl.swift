@@ -4,6 +4,7 @@ import SwiftUI
 /// from editing so the existing one-tap action is preserved.
 struct PlayerDanmakuControl: View {
     @Binding var isVisible: Bool
+    var popoverArrowEdge: Edge = .bottom
     var onPresentationChange: (Bool) -> Void = { _ in }
     var onToggle: () -> Void = {}
     @State private var isPresented = false
@@ -44,7 +45,7 @@ struct PlayerDanmakuControl: View {
             }
             .accessibilityLabel("弹幕设置")
             .help("字体、字号、可见度与画中画弹幕")
-            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            .popover(isPresented: $isPresented, arrowEdge: popoverArrowEdge) {
                 presentation
             }
         }
@@ -59,7 +60,7 @@ struct PlayerDanmakuControl: View {
     @ViewBuilder private var presentation: some View {
         #if os(macOS)
         PlayerDanmakuPanel(isVisible: $isVisible) { isPresented = false }
-            .frame(width: 320, height: 560)
+            .frame(width: 320, height: 440)
             .preferredColorScheme(.dark)
         #else
         PlayerDanmakuPanel(isVisible: $isVisible) { isPresented = false }
@@ -78,7 +79,9 @@ private struct DanmakuControlSurface: ViewModifier {
         #if os(macOS)
         content.background(.white.opacity(0.09), in: .capsule)
         #else
-        content.glassEffect(.regular, in: .capsule)
+        content
+            .environment(\.colorScheme, .dark)
+            .glassEffect(.regular.interactive(), in: .capsule)
         #endif
     }
 }
@@ -140,7 +143,7 @@ private struct PlayerDanmakuPanel: View {
         .scrollIndicators(.hidden)
         .foregroundStyle(.primary)
         .controlSize(.regular)
-        .tint(.accentColor)
+        .tint(Theme.accent)
         .environment(\.colorScheme, .dark)
     }
 

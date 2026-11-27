@@ -7,6 +7,7 @@ import Foundation
 public enum RoomLink {
     private static let roomSchemes: Set<String> = ["simplelive", "douyu"]
     private static let webHosts: Set<String> = ["douyu.com", "www.douyu.com", "m.douyu.com"]
+    private static let reservedWebPaths: Set<String> = ["directory", "search", "cate", "g_all", "member", "topic"]
 
     public static func roomID(from raw: String) -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,10 +35,15 @@ public enum RoomLink {
                 return nil
             }
         } else if ["https", "http"].contains(scheme), webHosts.contains(host) {
-            if parts.count == 1 {
-                candidate = parts.first
+            if parts.count == 1, let first = parts.first, !reservedWebPaths.contains(first.lowercased()) {
+                candidate = first
             } else if parts.count == 2, parts[0] == "room" {
                 candidate = parts[1]
+            } else if parts.count == 2, parts[0] == "topic",
+                      let rid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "rid" })?.value,
+                      isDigits(rid) {
+                // 赛事专题链接：https://www.douyu.com/topic/S14?rid=288016
+                candidate = rid
             } else {
                 return nil
             }

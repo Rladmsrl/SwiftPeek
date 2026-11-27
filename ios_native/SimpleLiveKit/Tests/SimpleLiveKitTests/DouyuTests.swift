@@ -129,6 +129,16 @@ struct DouyuPacketTests {
         #expect(DouyuPacket.decode(Data()).isEmpty)
         #expect(DouyuPacket.decode(Data([1, 2, 3])).isEmpty)
     }
+
+    @Test("空体封包不会中断同帧后续消息")
+    func skipsEmptyBodyPacketInBatch() {
+        var emptyPacket = Data()
+        // length = 9 -> bodyLength = 9 - 9 = 0, followed by 1 NUL terminator byte
+        emptyPacket.append(contentsOf: [9, 0, 0, 0, 9, 0, 0, 0, 0xB2, 0x02, 0, 0, 0])
+        let valid = "type@=chatmsg/nn@=甲/txt@=正常/dms@=1/"
+        emptyPacket.append(DouyuPacket.encode(valid))
+        #expect(DouyuPacket.decode(emptyPacket) == [valid])
+    }
 }
 
 // MARK: - 签名
@@ -202,9 +212,30 @@ struct DouyuHelperTests {
         ("12.3万", 123_000),
         ("1万", 10_000),
         ("abc", -999),
+        ("nan", -999),
+        ("inf", -999),
+        ("1e30万", -999),
     ])
     func parseHotNumber(input: String, expected: Int) {
         #expect(DouyuSite.parseHotNumber(input) == expected)
+    }
+
+    @Test("颜色数值按位解码并拒绝负数")
+    func colorFromNumber() {
+        #expect(LiveMessageColor.fromNumber(0x0000FF) == LiveMessageColor(0, 0, 255))
+        #expect(LiveMessageColor.fromNumber(0x1E87F0) == LiveMessageColor(30, 135, 240))
+        #expect(LiveMessageColor.fromNumber(-1) == .white)
+    }
+
+    @Test("签名参数拒绝非 ASCII 数字与非法设备号")
+    func signRejectsNonASCII() throws {
+        let script = "function ub98484234(a,b,c){return 'v=1&did='+b+'&tt='+c+'&sign=0123456789abcdef0123456789abcdef'}"
+        #expect(throws: LiveCoreError.self) {
+            _ = try DouyuSign.sign(roomJS: script, roomID: "١٢٣", timestamp: 1_700_000_000)
+        }
+        #expect(throws: LiveCoreError.self) {
+            _ = try DouyuSign.sign(roomJS: script, roomID: "9999", deviceID: "zzzz", timestamp: 1_700_000_000)
+        }
     }
 
     @Test("rtmp_live 的 &amp; 必须还原，否则鉴权参数失效")
@@ -251,9 +282,12 @@ struct JSONTests {
 
     @Test("数字与字符串互转")
     func numberStringCoercion() throws {
-        let json = try JSON(data: Data(#"{"a":123,"b":"456","c":"12.5"}"#.utf8))
+        let json = try JSON(data: Data(#"{"a":123,"b":"456","c":"12.5","d":"nan","e":"inf","f":"1e30"}"#.utf8))
         #expect(json["a"].stringValue == "123")
         #expect(json["b"].intValue == 456)
         #expect(json["c"].int == 12)
+        #expect(json["d"].int == nil)
+        #expect(json["e"].int == nil)
+        #expect(json["f"].int == nil)
     }
 }

@@ -14,6 +14,10 @@ struct DiagnosticsTests {
         #expect(text.contains("sign=[redacted]"))
         #expect(LiveDiagnostics.redact(String(repeating: "x", count: 2000)).count == 1024)
         #expect(!LiveDiagnostics.redact("failed /Users/example/Library/file.log").contains("example"))
+        let extra = LiveDiagnostics.redact(#"wss://danmu.example/ws wsSecret=abc123 Authorization: Bearer tok999 Cookie: a=1; b=2 {"token":"jsonsec"}"#)
+        for secret in ["danmu.example", "abc123", "tok999", "a=1", "b=2", "jsonsec"] {
+            #expect(!extra.contains(secret))
+        }
     }
 
     @Test("轮转有上限且保持每行合法 JSON")

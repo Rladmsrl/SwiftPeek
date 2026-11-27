@@ -51,7 +51,9 @@ struct SimpleLiveApp: App {
                 }
                 .fullScreenCover(isPresented: $multiWatch.isPresented, onDismiss: { multiWatch.finish() }) {
                     MultiWatchView()
+                        .followTransferPresentation()
                         .appAppearance()
+                        .environment(followTransfer)
                         .environment(multiWatch)
                         .environment(settings)
                         .environment(library)

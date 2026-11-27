@@ -137,15 +137,35 @@ final class PiPDanmakuTimeline {
 final class PiPDanmakuRasterizer {
     let timeline = PiPDanmakuTimeline()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private var cachedBitmap: CGContext?
+    private var cachedSize = CGSize.zero
+
+    func reset() {
+        timeline.reset()
+        cachedBitmap = nil
+        cachedSize = .zero
+    }
 
     func render(_ snapshot: PiPDanmakuSnapshot, size: CGSize, at time: TimeInterval) -> CGImage? {
+        guard size.width > 0, size.height > 0 else { return nil }
         let canvas = CGSize(width: 480, height: 480 * size.height / size.width)
         timeline.update(snapshot, size: canvas, at: time)
-        guard !timeline.items.isEmpty,
-              let bitmap = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                  bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-                  bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
-        else { return nil }
+        guard !timeline.items.isEmpty else { return nil }
+        let bitmap: CGContext
+        if let existing = cachedBitmap, cachedSize == size {
+            bitmap = existing
+        } else {
+            guard let created = CGContext(
+                data: nil, width: Int(size.width), height: Int(size.height),
+                bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) else { return nil }
+            cachedBitmap = created
+            cachedSize = size
+            bitmap = created
+        }
+        bitmap.clear(CGRect(origin: .zero, size: size))
+        bitmap.saveGState()
         bitmap.scaleBy(x: size.width / canvas.width, y: size.height / canvas.height)
         for item in timeline.items {
             let origin = timeline.origin(for: item)
@@ -153,6 +173,7 @@ final class PiPDanmakuRasterizer {
             bitmap.setAlpha(item.opacity)
             bitmap.draw(item.image, in: CGRect(origin: origin, size: item.size))
         }
+        bitmap.restoreGState()
         return bitmap.makeImage()
     }
 }
@@ -210,7 +231,7 @@ final class PiPAsyncDanmakuRenderer: @unchecked Sendable {
                 guard let self else { return }
                 autoreleasepool {
                     if self.renderedGeneration != token {
-                        self.rasterizer.timeline.reset()
+                        self.rasterizer.reset()
                         self.renderedGeneration = token
                     }
                     let image = self.rasterizer.render(snapshot, size: size, at: time)

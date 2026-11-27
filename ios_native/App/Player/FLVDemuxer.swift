@@ -117,16 +117,19 @@ struct FLVVideoTag {
 
     /// 只读前两个字节，不拷贝帧体。缓冲层逐帧校验时用，避免每帧多复制一次整帧数据。
     struct Header {
+        let frameType: UInt8
         let isAVC: Bool
         let isKeyframe: Bool
         let packetType: UInt8
-        var isSequenceHeader: Bool { packetType == 0 }
-        var isNALUs: Bool { packetType == 1 }
+        var isCommandFrame: Bool { frameType == 5 }
+        var isSequenceHeader: Bool { !isCommandFrame && packetType == 0 }
+        var isNALUs: Bool { !isCommandFrame && packetType == 1 }
 
         init?(payload: Data) {
             guard payload.count >= 2, let first = payload.first else { return nil }
+            frameType = (first & 0xF0) >> 4
             isAVC = first & 0x0F == 7
-            isKeyframe = (first & 0xF0) >> 4 == 1
+            isKeyframe = frameType == 1
             packetType = payload[payload.index(after: payload.startIndex)]
         }
     }
@@ -138,7 +141,7 @@ struct FLVVideoTag {
         let byte0 = payload[base]
         let frameType = (byte0 & 0xF0) >> 4
         let codecID = byte0 & 0x0F
-        guard codecID == 7 else { return nil }  // 7 = AVC
+        guard frameType != 5, codecID == 7 else { return nil }  // 5 = command frame, 7 = AVC
 
         isKeyframe = frameType == 1
         let packetType = payload[payload.index(base, offsetBy: 1)]
@@ -394,9 +397,10 @@ struct AACConfig {
         let frequencyIndex = Int(((byte0 & 0x07) << 1) | ((byte1 & 0x80) >> 7))
         let channelConfig = UInt32((byte1 & 0x78) >> 3)
 
-        guard frequencyIndex < Self.sampleRates.count, channelConfig > 0 else { return nil }
+        guard frequencyIndex < Self.sampleRates.count, channelConfig > 0, channelConfig <= 7 else { return nil }
         sampleRate = Self.sampleRates[frequencyIndex]
-        channels = channelConfig
+        // ISO/IEC 14496-3 Table 1.19: channelConfiguration 7 表示 7.1 八声道
+        channels = channelConfig == 7 ? 8 : channelConfig
         magicCookie = config
     }
 

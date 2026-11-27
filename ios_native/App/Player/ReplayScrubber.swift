@@ -9,9 +9,11 @@ struct ReplayScrubber: View {
     let buffered: TimeInterval
     var heat: [Double] = []
     var chapters: [DouyuReplayChapter] = []
+    var onEditingChanged: ((Bool) -> Void)? = nil
     let onSeek: (TimeInterval) -> Void
 
     @State private var dragFraction: Double?
+    @GestureState private var isDraggingGesture = false
     @State private var hoverFraction: Double?
     @State private var previewWidth: CGFloat = 120
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -19,12 +21,19 @@ struct ReplayScrubber: View {
     private let heatHeight: CGFloat = 16
     private var active: Bool { dragFraction != nil || hoverFraction != nil }
     private var trackHeight: CGFloat { active ? 6 : 4 }
+    private var totalHeight: CGFloat {
+        #if os(iOS)
+        max(44, heatHeight + 28)
+        #else
+        heatHeight + 18
+        #endif
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let width = max(geometry.size.width, 1)
             let fraction = dragFraction ?? progress(time)
-            let trackY = geometry.size.height - 9
+            let trackY = geometry.size.height - 12
             ZStack(alignment: .topLeading) {
                 Canvas { context, size in
                     drawHeat(in: &context, size: size, trackY: trackY, played: fraction)
@@ -41,17 +50,25 @@ struct ReplayScrubber: View {
                     previewLabel(for: preview)
                         .fixedSize()
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { previewWidth = $0 }
-                        .position(x: clampedX, y: -16)
+                        .position(x: clampedX, y: -26)
                         .allowsHitTesting(false)
                 }
             }
             .contentShape(.rect)
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { value in dragFraction = clamp(value.location.x / width) }
+                    .updating($isDraggingGesture) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { value in
+                        let wasDragging = dragFraction != nil
+                        dragFraction = clamp(value.location.x / width)
+                        if !wasDragging { onEditingChanged?(true) }
+                    }
                     .onEnded { value in
                         let target = clamp(value.location.x / width)
                         dragFraction = nil
+                        onEditingChanged?(false)
                         if duration > 0 { onSeek(target * duration) }
                     }
             )
@@ -63,9 +80,22 @@ struct ReplayScrubber: View {
                 }
             }
             #endif
+            .onChange(of: isDraggingGesture) { _, dragging in
+                // 手势被系统中断（例如底栏上滑）时不会走 onEnded，这里兜底复位避免进度条卡死
+                if !dragging, dragFraction != nil {
+                    dragFraction = nil
+                    onEditingChanged?(false)
+                }
+            }
+            .onDisappear {
+                if dragFraction != nil {
+                    dragFraction = nil
+                    onEditingChanged?(false)
+                }
+            }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
         }
-        .frame(height: heatHeight + 18)
+        .frame(height: totalHeight)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(ReplayPlayer.format(time))，共 \(ReplayPlayer.format(duration))")
@@ -137,12 +167,12 @@ struct ReplayScrubber: View {
         let chapter = chapters.last { $0.start <= target }
         return VStack(spacing: 2) {
             if let chapter {
-                Text(chapter.title).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                Text(chapter.title).font(.caption2.weight(.medium)).lineLimit(1)
                     .frame(maxWidth: 220)
                     .foregroundStyle(.white.opacity(0.85))
             }
             Text(ReplayPlayer.format(target))
-                .font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
         }
         .padding(.horizontal, 10).padding(.vertical, 5)

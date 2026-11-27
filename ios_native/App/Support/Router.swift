@@ -28,19 +28,27 @@ final class Router {
     var minePath = NavigationPath()
 
     /// 处理外部链接，返回是否成功识别。
-    /// 同时支持 `simplelive://` 与按站点命名的 `douyu://`。
+    /// 支持 `simplelive://`、`douyu://` 以及斗鱼网页/录像链接（`https://v.douyu.com/show/...`）。
     @discardableResult
     func handle(url: URL) -> Bool {
-        let supportedSchemes = ["simplelive", "douyu"]
+        if let replay = DouyuReplayService.parseLink(url.absoluteString) {
+            selectedTab = .recommend
+            recommendPath = NavigationPath()
+            recommendPath.append(ReplayRoute(hashID: replay.hashID, start: replay.start))
+            return true
+        }
+
+        let supportedSchemes = ["simplelive", "douyu", "http", "https"]
         guard let scheme = url.scheme?.lowercased(), supportedSchemes.contains(scheme) else {
             return false
         }
 
-        // 支持 simplelive://room/9999、douyu:9999 与 simplelive://9999。
-        // 只认这几种明确格式，与 Mac 共用同一个解析器；不再把链接里的所有数字拼成房间号。
+        // 支持 simplelive://room/9999、douyu:9999、simplelive://9999 与斗鱼房间网页链接。
+        // 只认明确格式，与 Mac 共用同一个解析器；不再把链接里的所有数字拼成房间号。
         let roomID: String?
         let path = url.pathComponents.filter { $0 != "/" }
-        if let host = url.host, !host.isEmpty, path.isEmpty, host.allSatisfy({ $0.isASCII && $0.isNumber }) {
+        if (scheme == "simplelive" || scheme == "douyu"),
+           let host = url.host, !host.isEmpty, path.isEmpty, host.allSatisfy({ $0.isASCII && $0.isNumber }) {
             roomID = host
         } else {
             roomID = RoomLink.roomID(from: url.absoluteString)

@@ -14,6 +14,7 @@ struct ResponsiveMediaGrid<Content: View>: View {
         var width: CGFloat = 0
         var foldStart: CGFloat?
         var foldEnd: CGFloat?
+        var hasHorizontalFold = false
     }
 
     private var leadingInset: CGFloat {
@@ -45,7 +46,7 @@ struct ResponsiveMediaGrid<Content: View>: View {
 
     var body: some View {
         LazyVGrid(columns: columns, spacing: rowSpacing) {
-            if #available(iOS 27.1, *) {
+            if #available(iOS 27.1, *), metrics.hasHorizontalFold {
                 ForEach(subviews: content()) { card in
                     card.modifier(HorizontalFoldAvoidance())
                 }
@@ -59,12 +60,12 @@ struct ResponsiveMediaGrid<Content: View>: View {
             .onGeometryChange(for: Metrics.self) { geometry in
                 var value = Metrics(width: geometry.size.width)
                 if #available(iOS 27.1, *) {
-                    if let fold = geometry.reservedRegions(kind: .division).first(where: {
-                        $0.isActive && $0.frame.height > $0.frame.width
-                    }) {
+                    let divisions = geometry.reservedRegions(kind: .division).filter(\.isActive)
+                    if let fold = divisions.first(where: { $0.frame.height > $0.frame.width }) {
                         value.foldStart = max(0, fold.frame.minX)
                         value.foldEnd = min(value.width, fold.frame.maxX)
                     }
+                    value.hasHorizontalFold = divisions.contains { $0.frame.width > $0.frame.height }
                 }
                 return value
             } action: { metrics = $0 }

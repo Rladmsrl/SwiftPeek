@@ -1,5 +1,6 @@
 import SimpleLiveKit
 import SwiftUI
+import UIKit
 
 /// 直播间封面网格。推荐、分类和搜索共用同一种列宽与间距。
 private struct RoomGrid<Rooms: RandomAccessCollection>: View where Rooms.Element == LiveRoomItem {
@@ -10,10 +11,18 @@ private struct RoomGrid<Rooms: RandomAccessCollection>: View where Rooms.Element
     var body: some View {
         ResponsiveMediaGrid(minimumWidth: horizontalSizeClass == .regular ? 216 : 160, spacing: 12, rowSpacing: 20) {
             ForEach(rooms) { room in
-                NavigationLink(value: RoomRoute(roomID: room.roomID, title: room.title)) {
+                NavigationLink(value: RoomRoute(roomID: room.roomID, title: room.userName.isEmpty ? room.title : room.userName)) {
                     RoomCard(room: room)
                 }
                 .buttonStyle(PressableStyle())
+                .contextMenu {
+                    NavigationLink(value: ReplayRoute(roomID: room.roomID)) {
+                        Label("查看录像", systemImage: "play.rectangle.on.rectangle")
+                    }
+                    Button("复制房间号", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = room.roomID
+                    }
+                }
                 .task { await loadMore?(room) }
             }
         }
@@ -70,8 +79,7 @@ struct CategoryView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 96 : 76), spacing: 8, alignment: .top)],
-                          spacing: 20) {
+                ResponsiveMediaGrid(minimumWidth: horizontalSizeClass == .regular ? 96 : 76, spacing: 8, rowSpacing: 20) {
                     ForEach(children) { sub in
                         NavigationLink(value: sub) {
                             CategoryTile(category: sub)
@@ -104,6 +112,9 @@ struct CategoryView: View {
             .task {
                 await store.load()
                 if group == nil { group = store.categories.first?.id }
+            }
+            .onChange(of: store.categories.first?.id) { _, first in
+                if group == nil { group = first }
             }
         }
     }
@@ -150,9 +161,37 @@ struct SearchView: View {
         self.store = store
     }
 
+    private var directRoomID: String? {
+        let trimmed = store.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return trimmed
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
+                if let directRoomID {
+                    NavigationLink(value: RoomRoute(roomID: directRoomID, title: "房间 \(directRoomID)")) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.right.circle.fill")
+                                .foregroundStyle(Theme.accent)
+                            Text("直接进入直播间 \(directRoomID)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(Theme.softFill, in: .rect(cornerRadius: 12))
+                    }
+                    .buttonStyle(PressableStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+
                 Picker("范围", selection: $store.scope) {
                     ForEach(SearchStore.Scope.allCases) { scope in
                         Text(scope.rawValue).tag(scope)
@@ -211,11 +250,18 @@ struct SearchView: View {
             }
             .navigationTitle("搜索")
             .searchable(text: $store.keyword, prompt: "主播昵称、直播间或录像链接")
+            .onChange(of: store.keyword) { _, value in
+                if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    store.search()
+                }
+            }
             .onSubmit(of: .search) {
-                // 粘贴的录像链接或直播间链接直接打开，不当作关键词搜索
-                if let replay = DouyuReplayService.parseLink(store.keyword) {
+                let trimmed = store.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                // 粘贴的完整录像链接或直播间链接直接打开；纯数字同时展示快捷直达卡片并允许按昵称搜索
+                if let replay = DouyuReplayService.parseLink(trimmed) {
                     path.append(ReplayRoute(hashID: replay.hashID, start: replay.start))
-                } else if let roomID = RoomLink.roomID(from: store.keyword) {
+                } else if trimmed.contains("://") || trimmed.contains(":"),
+                          let roomID = RoomLink.roomID(from: trimmed) {
                     path.append(RoomRoute(roomID: roomID, title: "房间 \(roomID)"))
                 } else {
                     store.search()

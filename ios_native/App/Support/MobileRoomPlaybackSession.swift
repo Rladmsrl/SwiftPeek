@@ -12,10 +12,23 @@ protocol MobilePlaybackEngine: AnyObject {
     var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)? { get set }
     var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)? { get set }
     var onSustainedUnderrun: (@MainActor () -> Void)? { get set }
+    var onAudioRouteLost: (@MainActor () -> Void)? { get set }
+    var isVideoOutputSuspended: Bool { get set }
     var diagnosticFields: [String: String] { get }
     func start(url: String, headers: [String: String]?)
     func stop()
     func abortReconnect(reason: String)
+}
+
+extension MobilePlaybackEngine {
+    var onAudioRouteLost: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+    var isVideoOutputSuspended: Bool {
+        get { false }
+        set {}
+    }
 }
 
 @MainActor
@@ -116,6 +129,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
             self.store.commitReplacementStream(prepared)
         }
         player.onSustainedUnderrun = { [weak self] in self?.lowerQualityForWeakNetwork() }
+        player.onAudioRouteLost = { [weak self] in self?.stopPlayback() }
         loadRoom(selection: selection)
         LiveDiagnostics.record("room.open", roomID: roomID, fields: player.diagnosticFields)
         telemetry = Task { [weak self] in
@@ -146,6 +160,8 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil
+        player.onAudioRouteLost = nil
+        player.isVideoOutputSuspended = false
         player.stop()
         let store = self.store
         Task { await store.stop() }
@@ -272,7 +288,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
             self.isWorking = false
             guard changed else { return }
             self.weakNetworkQualityFloor = max(self.weakNetworkQualityFloor ?? 0, index)
-            store.danmakuNotice = "网络较差，已自动切换到\(name)"
+            store.showTransientNotice("网络较差，已自动切换到\(name)")
             if self.mayPlay, let url = store.currentStreamURL {
                 self.player.start(url: url, headers: store.playURL?.headers)
             }
@@ -316,6 +332,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         backgroundTask?.cancel()
         backgroundTask = nil
         guard opened else { return }
+        player.isVideoOutputSuspended = isBackgrounded && backgroundAudio && !isPictureInPictureActive
         if !suspended && (!isBackgrounded || backgroundAudio || isPictureInPictureActive) {
             if resumeAfterBackground {
                 resumeAfterBackground = false
@@ -356,6 +373,8 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil
+        player.onAudioRouteLost = nil
+        player.isVideoOutputSuspended = false
         let store = self.store
         Task { await store.stop() }
         LiveDiagnostics.record("room.close", roomID: roomID, fields: player.diagnosticFields)

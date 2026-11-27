@@ -43,12 +43,13 @@ public struct DouyuSign: Sendable {
             throw LiveCoreError("CryptoJS 资源缺失，无法生成斗鱼签名")
         }
 
-        // 参数均为纯数字/十六进制串，无注入风险；仍做一次白名单校验
-        let safeRoom = roomID.filter { $0.isNumber }
-        let safeDevice = deviceID.filter { $0.isHexDigit }
-        guard !safeRoom.isEmpty, !safeDevice.isEmpty else {
+        // 参数均为纯 ASCII 数字 / 十六进制串，拒绝非法或非 ASCII 字符
+        guard !roomID.isEmpty, roomID.allSatisfy({ $0.isASCII && $0.isNumber }),
+              !deviceID.isEmpty, deviceID.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
             throw LiveCoreError("房间号或设备号非法")
         }
+        let safeRoom = roomID
+        let safeDevice = deviceID
 
         let context = try pool.borrow(cryptoJS: cryptoJSSource)
         var healthy = false

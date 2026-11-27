@@ -35,7 +35,7 @@ final class ReplayPlayer {
     var rate: Float = 1 {
         didSet {
             player.defaultRate = rate
-            if player.rate != 0 { player.rate = rate }
+            if isPlaying || player.rate != 0 { player.rate = rate }
         }
     }
     var volume: Double = 1 { didSet { player.volume = Float(min(max(volume, 0), 1)) } }
@@ -158,9 +158,6 @@ final class ReplayPlayer {
         let item = AVPlayerItem(asset: asset)
         observe(item)
         player.replaceCurrentItem(with: item)
-        #if os(iOS)
-        if isPiPActive { refreshPiPDanmaku() }
-        #endif
     }
 
     private func observe(_ item: AVPlayerItem) {
@@ -175,6 +172,10 @@ final class ReplayPlayer {
                     self.videoSize = size.width > 0 ? size : nil
                     #if os(macOS)
                     self.floating.updateVideoSize(self.videoSize)
+                    #else
+                    if self.isPiPActive, self.videoOutput == nil, size.width > 0, size.height > 0 {
+                        self.refreshPiPDanmaku()
+                    }
                     #endif
                 }
             },
@@ -184,6 +185,7 @@ final class ReplayPlayer {
             center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
                 MainActor.assumeIsolated {
                     guard let self, let item, item === self.player.currentItem else { return }
+                    self.pendingAutoplay = false
                     self.state = .ended
                     self.onEnded?()
                 }
@@ -204,6 +206,9 @@ final class ReplayPlayer {
         case .readyToPlay:
             let seconds = item.duration.seconds
             if seconds.isFinite, seconds > 0 { duration = seconds }
+            #if os(iOS)
+            if isPiPActive, videoOutput == nil { refreshPiPDanmaku() }
+            #endif
             guard state == .loading else { return }
             seekToPendingStart(item)
         case .failed:
@@ -261,6 +266,9 @@ final class ReplayPlayer {
         resumeAfterInterruption = false
         resumeAfterBackground = false
         player.pause()
+        #if os(iOS)
+        PlaybackAudioSession.shared.release(audioSessionOwner)
+        #endif
         syncState()
     }
 
@@ -487,9 +495,11 @@ final class ReplayPlayer {
         floating.start(layer: playerLayer, size: videoSize, settings: settings,
                        isPlaying: { [weak self] in self?.isPlaying == true },
                        togglePlayback: { [weak self] in self?.togglePlay() },
+                       isMuted: { [weak self] in self?.isMuted == true },
+                       toggleMute: { [weak self] in self?.isMuted.toggle() },
                        snapshot: { [weak self] in self?.danmakuSnapshot?() ?? PiPDanmakuSnapshot() })
         #else
-        preparePiP(automatic: pipSettings?.data.autoPictureInPicture ?? false)
+        preparePiP(automatic: pipSettings?.autoPictureInPicture ?? false)
         guard let pip else { return }
         if pip.isPictureInPictureActive { pip.stopPictureInPicture() } else { pip.startPictureInPicture() }
         #endif
@@ -519,18 +529,17 @@ final class ReplayPlayer {
             return
         }
         if videoOutput == nil {
+            let size = item.presentationSize
+            // 等 presentationSize 就绪后再挂 AVPlayerItemVideoOutput，确保硬件直接缩放到 ≤960px，
+            // 避免首帧以 1080p/1440p 原尺寸输出再走 CPU 缩放。
+            guard size.width > 0, size.height > 0 else { return }
             var attributes: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
             ]
-            // Ask the decoder for the composite size (≤960 px) instead of scaling
-            // full 1080p/1440p frames on the CPU.
-            let size = item.presentationSize
-            if size.width > 0, size.height > 0 {
-                let scale = min(1, 960 / max(size.width, size.height))
-                attributes[kCVPixelBufferWidthKey as String] = Int(max(2, floor(size.width * scale / 2) * 2))
-                attributes[kCVPixelBufferHeightKey as String] = Int(max(2, floor(size.height * scale / 2) * 2))
-            }
+            let scale = min(1, 960 / max(size.width, size.height))
+            attributes[kCVPixelBufferWidthKey as String] = Int(max(2, floor(size.width * scale / 2) * 2))
+            attributes[kCVPixelBufferHeightKey as String] = Int(max(2, floor(size.height * scale / 2) * 2))
             let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attributes)
             item.add(output)
             videoOutput = output
@@ -590,13 +599,13 @@ private final class ReplayPiPDelegate: NSObject, AVPictureInPictureControllerDel
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in onChange(true) }
+        MainActor.assumeIsolated { onChange(true) }
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in onChange(false) }
+        MainActor.assumeIsolated { onChange(false) }
     }
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        Task { @MainActor in onChange(false) }
+        MainActor.assumeIsolated { onChange(false) }
     }
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {

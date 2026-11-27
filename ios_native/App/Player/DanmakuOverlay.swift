@@ -80,9 +80,11 @@ final class DanmakuHostView: DanmakuPlatformView {
         recalculateTracks()
     }
 
+    private static let topMargin: CGFloat = 6
+
     private func recalculateTracks() {
         let lineHeight = settings.fontSize * 1.6
-        let usableHeight = bounds.height * settings.areaRatio
+        let usableHeight = max(lineHeight, bounds.height * settings.areaRatio - Self.topMargin)
         let count = max(1, Int(usableHeight / lineHeight))
         guard count != trackCount || bounds.size != lastLayoutSize else { return }
         // Existing animations use the previous width/speed/track grid. Remove them
@@ -126,7 +128,7 @@ final class DanmakuHostView: DanmakuPlatformView {
     }
 
     func emit(text: String, color: PlatformColor) {
-        guard bounds.width > 0, !text.isEmpty else { return }
+        guard pausedAt == nil, bounds.width > 0, !text.isEmpty else { return }
         if trackAvailableAt.isEmpty { recalculateTracks() }
 
         let now = CACurrentMediaTime()
@@ -153,7 +155,7 @@ final class DanmakuHostView: DanmakuPlatformView {
         label.contentsScale = raster.scale
         label.frame = CGRect(
             x: bounds.width,
-            y: CGFloat(track) * lineHeight,
+            y: Self.topMargin + CGFloat(track) * lineHeight,
             width: width,
             height: raster.size.height
         )
@@ -266,6 +268,7 @@ extension DanmakuOverlay: UIViewRepresentable {
     func makeUIView(context: Context) -> DanmakuHostView {
         let view = DanmakuHostView()
         view.backgroundColor = .clear
+        view.clipsToBounds = true
         view.isUserInteractionEnabled = false
         view.settings = settings
         return view

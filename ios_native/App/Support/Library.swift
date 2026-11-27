@@ -176,12 +176,15 @@ final class LibraryStore {
         guard let index = follows.firstIndex(where: { $0.roomID == roomID }) else { return }
         follows.remove(at: index)
         roomStatus.removeValue(forKey: roomID)
+        statusAttemptedAt.removeValue(forKey: roomID)
         save(follows, to: followsURL)
     }
 
     func removeFollows(at offsets: IndexSet) {
         for index in offsets {
-            roomStatus.removeValue(forKey: follows[index].roomID)
+            let id = follows[index].roomID
+            roomStatus.removeValue(forKey: id)
+            statusAttemptedAt.removeValue(forKey: id)
         }
         follows.remove(atOffsets: offsets)
         save(follows, to: followsURL)
@@ -190,6 +193,7 @@ final class LibraryStore {
     func clearFollows() {
         follows.removeAll()
         roomStatus.removeAll()
+        statusAttemptedAt.removeAll()
         save(follows, to: followsURL)
     }
 
@@ -258,6 +262,10 @@ final class LibraryStore {
         for (id, brief, cancelled) in results {
             if !cancelled { statusAttemptedAt[id] = startedAt }
             guard let brief else { continue }
+            RoomStatusConfirmations.shared.record(roomID: id, status: brief.status)
+            if brief.roomID != id {
+                RoomStatusConfirmations.shared.record(roomID: brief.roomID, status: brief.status)
+            }
             guard let position = updated.firstIndex(where: { $0.roomID == id }) else { continue }
             status[id] = brief.status
             if !brief.title.isEmpty { updated[position].title = brief.title }
@@ -324,10 +332,21 @@ final class LibraryStore {
     func exportFollows(includeHistory: Bool = false) -> FollowTransferDocument {
         FollowTransferDocument(
             rooms: follows.map {
-                FollowTransferRoom(roomID: $0.roomID, userName: $0.userName, title: $0.title, avatar: $0.avatar)
+                FollowTransferRoom(
+                    roomID: $0.roomID,
+                    userName: String($0.userName.prefix(160)),
+                    title: String($0.title.prefix(512)),
+                    avatar: $0.avatar
+                )
             },
             history: (includeHistory ? history : []).map {
-                FollowTransferHistory(roomID: $0.roomID, userName: $0.userName, title: $0.title, cover: $0.cover, watchedAt: $0.watchedAt)
+                FollowTransferHistory(
+                    roomID: $0.roomID,
+                    userName: String($0.userName.prefix(160)),
+                    title: String($0.title.prefix(512)),
+                    cover: $0.cover,
+                    watchedAt: $0.watchedAt
+                )
             }
         )
     }

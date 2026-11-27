@@ -177,6 +177,36 @@ struct ReviewFixesCheck {
         precondition(recommend.rooms.count == 11, "Transient pagination error permanently disabled loadMore")
         print("PASS: transient pagination failure keeps infinite scroll retryable")
 
+        // Discover page must exclude offline, looping, and unconfirmed loopCandidate rooms,
+        // and immediately evict any room later confirmed offline/looping.
+        let statusStore = RoomStatusConfirmations(lookup: { id in
+            switch id {
+            case "cand-live": return .live
+            case "cand-loop": return .looping
+            case "cand-off": return .offline
+            default: throw LiveCoreError("lookup failed")
+            }
+        })
+        let discover = RecommendStore(confirmations: statusStore) { page in
+            precondition(page == 1)
+            return LiveCategoryResult(hasMore: false, items: [
+                LiveRoomItem(roomID: "live-1", title: "Live", cover: "", userName: "u1", status: .live),
+                LiveRoomItem(roomID: "off-1", title: "Off", cover: "", userName: "u2", status: .offline),
+                LiveRoomItem(roomID: "loop-1", title: "Loop", cover: "", userName: "u3", status: .looping),
+                LiveRoomItem(roomID: "cand-live", title: "CandLive", cover: "", userName: "u4", status: .loopCandidate),
+                LiveRoomItem(roomID: "cand-loop", title: "CandLoop", cover: "", userName: "u5", status: .loopCandidate),
+                LiveRoomItem(roomID: "cand-off", title: "CandOff", cover: "", userName: "u6", status: .loopCandidate),
+                LiveRoomItem(roomID: "cand-fail", title: "CandFail", cover: "", userName: "u7", status: .loopCandidate),
+            ])
+        }
+        await discover.refresh()
+        precondition(discover.rooms.map(\.roomID) == ["live-1", "cand-live"],
+                     "Discover included offline/looping rooms: \(discover.rooms.map(\.roomID))")
+        statusStore.record(roomID: "live-1", status: .offline)
+        precondition(discover.rooms.map(\.roomID) == ["cand-live"],
+                     "Discover did not evict room after authoritative offline status")
+        print("PASS: discover page excludes offline/looping/unconfirmed rooms and evicts rooms going offline")
+
         await store.stop()
         await replacement.stop()
     }

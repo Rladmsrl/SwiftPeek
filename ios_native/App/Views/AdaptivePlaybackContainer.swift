@@ -94,9 +94,13 @@ struct PlaybackCompanion<Info: View, Content: View>: View {
             VStack(spacing: 0) {
                 ScrollView {
                     info()
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { infoHeight = $0 }
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                            // 全屏时 companion 宽度会收为 0，不能把 0 宽下的异常换行高度写进 infoHeight
+                            if size.width > 0, size.height > 0 { infoHeight = size.height }
+                        }
                 }
-                    .frame(height: min(infoHeight, geometry.size.height * 0.4))
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(infoHeight, geometry.size.height * 0.4))
                 content()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }

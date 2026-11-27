@@ -48,8 +48,9 @@ struct ReplayListView: View {
             ResponsiveMediaGrid(minimumWidth: horizontalSizeClass == .regular ? 300 : 280, spacing: 16) {
                 ForEach(store.shows) { show in
                     if let first = show.videos.first {
+                        let showFraction = show.videos.compactMap { progress.fraction(for: $0.hashID) }.max()
                         NavigationLink(value: ReplayRoute(hashID: first.hashID, roomID: store.author?.roomID ?? store.roomID)) {
-                            ReplayShowCard(show: show, fraction: progress.fraction(for: first.hashID))
+                            ReplayShowCard(show: show, fraction: showFraction)
                         }
                         .buttonStyle(PressableStyle())
                         .task { await store.loadMoreIfNeeded(current: show) }
@@ -107,12 +108,13 @@ struct ReplayShowCard: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.top, 8)
-            if !show.title.isEmpty {
+            if !show.sessionLabel.isEmpty, !show.title.isEmpty {
                 Text(show.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .padding(.top, 3)
             }
         }
         .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -157,7 +159,11 @@ struct ReplayView: View {
     @State private var panel: ReplayPanel = .danmaku
     @State private var controlsVisible = true
     @State private var showingDanmakuSettings = false
+    @State private var isScrubbing = false
+    @State private var isLocked = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var listRefreshTask: Task<Void, Never>?
+    @State private var followDanmaku = true
     @State private var wantsFullscreen = false
     @State private var hud: PlayerHUD?
     @State private var homeTab: AppTab?
@@ -165,6 +171,9 @@ struct ReplayView: View {
 
     @State private var sceneContext = PlayerSceneContext()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(AppSettings.self) private var settings
     @Environment(Router.self) private var router
 
@@ -213,9 +222,10 @@ struct ReplayView: View {
         .task { start() }
         .onDisappear {
             hideTask?.cancel()
-            if MobilePlaybackInterruption.shared.isActive { return }
-            // 全屏时没有 Tab 栏，只有深链会切走页面；无论是否切 Tab 都要恢复方向
+            listRefreshTask?.cancel()
+            listRefreshTask = nil
             if isFullscreen { exitFullscreen() }
+            if MobilePlaybackInterruption.shared.isActive { return }
             // 切 Tab 只是被盖住，不打断播放（别的页面接管前台时会暂停这里）
             let isTabSwitch = homeTab != nil && router.selectedTab != homeTab
             guard !isTabSwitch else { return }
@@ -228,16 +238,17 @@ struct ReplayView: View {
             guard list == nil, let id, !id.isEmpty else { return }
             let store = ReplayListStore(roomID: id)
             list = store
-            Task { await store.refresh() }
+            listRefreshTask?.cancel()
+            listRefreshTask = Task { await store.refresh() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .background: player.setBackgrounded(true, keepAudio: settings.data.backgroundAudio)
+            case .background: player.setBackgrounded(true, keepAudio: settings.backgroundAudio)
             case .active: player.setBackgrounded(false, keepAudio: true)
             default: break
             }
         }
-        .onChange(of: settings.data.backgroundAudio) { _, enabled in
+        .onChange(of: settings.backgroundAudio) { _, enabled in
             player.setBackgrounded(scenePhase == .background, keepAudio: enabled)
         }
         .onChange(of: player.isPlaying) { _, playing in
@@ -245,9 +256,16 @@ struct ReplayView: View {
                 // 开始播放即接管前台，其他直播间 / 录像页暂停
                 ForegroundPlayback.shared.claim(foreground)
                 scheduleHide()
-            } else { controlsVisible = true }
+            } else {
+                hideTask?.cancel()
+                controlsVisible = true
+            }
         }
-        .onChange(of: settings.data.autoPictureInPicture) { player.preparePiP(automatic: settings.data.autoPictureInPicture) }
+        .onChange(of: voiceOver) { _, enabled in
+            if enabled { hideTask?.cancel(); controlsVisible = true }
+            else if player.isPlaying { scheduleHide() }
+        }
+        .onChange(of: settings.autoPictureInPicture) { player.preparePiP(automatic: settings.autoPictureInPicture) }
     }
 
     private func start() {
@@ -266,7 +284,7 @@ struct ReplayView: View {
         }
         started = true
         session.configure(settings: settings)
-        player.setBackgrounded(scenePhase == .background, keepAudio: settings.data.backgroundAudio)
+        player.setBackgrounded(scenePhase == .background, keepAudio: settings.backgroundAudio)
         if let reopening {
             if let hashID = reopening.hashID { session.open(hashID: hashID, autoplay: false) }
         } else if let hashID = route.hashID {
@@ -276,7 +294,8 @@ struct ReplayView: View {
         if list == nil, let roomID = route.roomID {
             let store = ReplayListStore(roomID: roomID)
             list = store
-            Task { await store.refresh() }
+            listRefreshTask?.cancel()
+            listRefreshTask = Task { await store.refresh() }
         }
     }
 
@@ -286,7 +305,7 @@ struct ReplayView: View {
         @Bindable var player = player
         return ZStack {
             Color.black
-            ReplayVideoView(player: player) { player.preparePiP(automatic: settings.data.autoPictureInPicture) }
+            ReplayVideoView(player: player) { player.preparePiP(automatic: settings.autoPictureInPicture) }
                 .allowsHitTesting(false)
             if let feed = session.feed {
                 ObservationScope {
@@ -298,7 +317,7 @@ struct ReplayView: View {
                     .allowsHitTesting(false)
             }
             if fullscreen {
-                PlayerGestureSurface(volume: $player.volume, hud: $hud, sceneContext: sceneContext, isLocked: false,
+                PlayerGestureSurface(volume: $player.volume, hud: $hud, sceneContext: sceneContext, isLocked: isLocked,
                                      onSingleTap: toggleControls, onDoubleTap: { player.togglePlay() })
             } else {
                 Color.clear.contentShape(.rect)
@@ -307,11 +326,30 @@ struct ReplayView: View {
             }
             statusOverlay
             if let hud { PlayerHUDView(hud: hud) }
-            if controlsVisible || !player.isPlaying {
-                controlsOverlay(fullscreen: fullscreen).transition(.opacity)
+            if controlsVisible {
+                if fullscreen && isLocked {
+                    replayLockToggle
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .padding(.leading, 16)
+                } else {
+                    controlsOverlay(fullscreen: fullscreen).transition(.opacity)
+                }
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: controlsVisible)
+        .environment(\.colorScheme, .dark)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isLocked)
+    }
+
+    private var replayLockToggle: some View {
+        Button {
+            isLocked.toggle()
+            scheduleHide()
+        } label: {
+            Image(systemName: isLocked ? "lock.fill" : "lock.open")
+        }
+        .buttonStyle(PlayerControlButtonStyle())
+        .accessibilityLabel(isLocked ? "解锁屏幕" : "锁定屏幕")
     }
 
     private var showsTransport: Bool {
@@ -420,13 +458,21 @@ struct ReplayView: View {
                 }
                 ObservationScope {
                     ReplayScrubber(time: player.displayTime, duration: session.duration, buffered: player.bufferedTime,
-                                   heat: session.heat.bins, chapters: session.chapters) { target in
+                                   heat: session.heat.bins, chapters: session.chapters,
+                                   onEditingChanged: { scrubbing in
+                                       isScrubbing = scrubbing
+                                       if scrubbing { hideTask?.cancel(); controlsVisible = true }
+                                       else { scheduleHide() }
+                                   }) { target in
                         session.seek(to: target)
                         scheduleHide()
                     }
                 }
                 .disabled(session.phase != .loaded)
             }
+        }
+        .overlay(alignment: .leading) {
+            if fullscreen { replayLockToggle }
         }
         .padding(.horizontal, fullscreen ? 20 : 12)
         .padding(.top, fullscreen ? 12 : 10)
@@ -446,6 +492,7 @@ struct ReplayView: View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
                 PlayerDanmakuControl(isVisible: Binding(get: { session.isDanmakuVisible }, set: { session.isDanmakuVisible = $0 }),
+                                     popoverArrowEdge: .top,
                                      onPresentationChange: { shown in
                                          showingDanmakuSettings = shown
                                          if shown { hideTask?.cancel(); controlsVisible = true }
@@ -474,6 +521,7 @@ struct ReplayView: View {
                         .playerControlChrome()
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("播放速度与清晰度")
                 if ReplayPlayer.isPiPSupported {
                     Button { player.togglePiP() } label: {
                         Image(systemName: player.isPiPActive ? "pip.exit" : "pip.enter")
@@ -543,10 +591,10 @@ struct ReplayView: View {
 
     @ViewBuilder private var panelContent: some View {
         switch panel {
-        // 弹幕随进度追加、当前章节随进度变化，各自包成观察边界
+        // 弹幕随进度追加、当前章节随进度变化、选集读取进度与列表，各自包成观察边界
         case .danmaku: ObservationScope { danmakuList }
         case .chapters: ObservationScope { chapterList }
-        case .episodes: episodeList
+        case .episodes: ObservationScope { episodeList }
         }
     }
 
@@ -556,6 +604,7 @@ struct ReplayView: View {
             List {
                 if let notice = session.feed?.notice {
                     Text(notice).font(.caption2).foregroundStyle(.orange)
+                        .listRowBackground(Color.clear)
                 }
                 ForEach(recent) { item in
                     Button { session.seek(to: item.offset) } label: {
@@ -565,19 +614,45 @@ struct ReplayView: View {
                                 .frame(width: 44, alignment: .leading)
                             Text(item.userName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 .frame(maxWidth: 80, alignment: .leading)
-                            Text(item.text).font(.callout).foregroundStyle(item.color.listForeground)
+                            Text(item.text).font(.callout).foregroundStyle(item.color.listForeground(for: colorScheme))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                         }
                         .contentShape(.rect)
+                        .accessibilityElement(children: .combine)
                     }
                     .buttonStyle(.plain)
                     .id(item.id)
                     .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                let maxOffset = max(0, geometry.contentSize.height - geometry.containerSize.height)
+                return maxOffset - geometry.contentOffset.y <= 48
+            } action: { _, nearBottom in
+                followDanmaku = nearBottom
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !followDanmaku, let lastID = recent.last?.id {
+                    Button {
+                        followDanmaku = true
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    } label: {
+                        Label("跟随进度", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .glassEffect(.regular.tint(Theme.accent).interactive(), in: .capsule)
+                    .padding(14)
+                }
+            }
             .overlay {
                 if recent.isEmpty {
                     ContentUnavailableView {
@@ -588,7 +663,7 @@ struct ReplayView: View {
                 }
             }
             .onChange(of: recent.last?.id) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+                if followDanmaku, let id { proxy.scrollTo(id, anchor: .bottom) }
             }
         }
     }
@@ -617,11 +692,13 @@ struct ReplayView: View {
                     Spacer(minLength: 0)
                 }
                 .contentShape(.rect)
+                .accessibilityElement(children: .combine)
             }
             .buttonStyle(.plain)
-            .listRowBackground(chapter.id == current ? Theme.accentSoft.opacity(0.6) : nil)
+            .listRowBackground(chapter.id == current ? Theme.accentSoft.opacity(0.6) : Color.clear)
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .overlay {
             if session.chapters.isEmpty {
                 ContentUnavailableView("暂无章节", systemImage: "sparkles", description: Text("这段录像还没有斗鱼 AI 章节"))
@@ -643,12 +720,14 @@ struct ReplayView: View {
                                        playing: video.hashID == session.hashID)
                         }
                         .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
                     }
                 }
             }
             Section("全部录像") {
                 if let list {
                     ForEach(list.shows) { show in
+                        let showFraction = show.videos.compactMap { progress.fraction(for: $0.hashID) }.max()
                         Button {
                             if let first = show.videos.first, show.showID != detail?.showID { session.open(hashID: first.hashID) }
                         } label: {
@@ -656,19 +735,52 @@ struct ReplayView: View {
                                        title: show.sessionLabel.isEmpty ? show.title : show.sessionLabel,
                                        subtitle: [show.relativeDate, show.totalDuration, show.partCount > 1 ? "\(show.partCount) 段" : ""]
                                            .filter { !$0.isEmpty }.joined(separator: " · "),
-                                       fraction: show.videos.first.flatMap { progress.fraction(for: $0.hashID) },
+                                       fraction: showFraction,
                                        playing: show.showID == detail?.showID)
                         }
                         .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
                         .task { await list.loadMoreIfNeeded(current: show) }
                     }
-                    if list.phase == .loading { ProgressView().frame(maxWidth: .infinity) }
+                    if list.phase == .loading && list.shows.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                    } else if list.isLoadingMore {
+                        ProgressView().controlSize(.small).frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                    } else if case .failed(let message) = list.phase, list.shows.isEmpty {
+                        VStack(spacing: 8) {
+                            Text(message).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            Button("重试") {
+                                listRefreshTask?.cancel()
+                                listRefreshTask = Task { await list.refresh() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .listRowBackground(Color.clear)
+                    } else if list.phase == .loaded && list.shows.isEmpty {
+                        Text("这位主播还没有其他公开录像")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                            .listRowBackground(Color.clear)
+                    }
+                } else if session.phase == .loading {
+                    ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
                 } else {
-                    ProgressView().frame(maxWidth: .infinity)
+                    Text("暂无更多录像")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .listRowBackground(Color.clear)
                 }
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
     }
 
     private func episodeRow(cover: String, title: String, subtitle: String, fraction: Double?, playing: Bool) -> some View {
@@ -678,7 +790,10 @@ struct ReplayView: View {
                 .overlay(alignment: .bottom) {
                     if let fraction, fraction > 0 {
                         GeometryReader { geometry in
-                            Capsule().fill(Theme.accent).frame(width: geometry.size.width * fraction, height: 3)
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(.white.opacity(0.3))
+                                Capsule().fill(Theme.accent).frame(width: geometry.size.width * fraction)
+                            }
                         }.frame(height: 3).padding(.horizontal, 5).padding(.bottom, 4)
                     }
                 }
@@ -693,12 +808,13 @@ struct ReplayView: View {
             Spacer(minLength: 0)
         }
         .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: 动作
 
     private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.2)) { controlsVisible.toggle() }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { controlsVisible.toggle() }
         if controlsVisible { scheduleHide() }
     }
 
@@ -706,14 +822,14 @@ struct ReplayView: View {
     private func scheduleHide() {
         hideTask?.cancel()
         controlsVisible = true
-        guard !showingDanmakuSettings else { return }
+        guard !showingDanmakuSettings, !isScrubbing, !voiceOver else { return }
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "keepControls") { return }
         #endif
         hideTask = Task {
             try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, player.isPlaying else { return }
-            withAnimation(.easeOut(duration: 0.25)) { controlsVisible = false }
+            guard !Task.isCancelled, player.isPlaying, !showingDanmakuSettings, !isScrubbing, !voiceOver else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { controlsVisible = false }
         }
     }
 
@@ -728,6 +844,7 @@ struct ReplayView: View {
         LiveDiagnostics.record("ui.fullscreen", fields: ["page": "replay", "enabled": "false"])
         wantsFullscreen = false
         sceneContext.restoreOrientationBeforeFullscreen()
+        isLocked = false
         hud = nil
         controlsVisible = true
     }

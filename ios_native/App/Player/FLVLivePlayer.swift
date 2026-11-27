@@ -61,16 +61,37 @@ final class FLVLivePlayer {
     let diagnosticID = UUID().uuidString
     private let audioSessionOwner = UUID()
     var videoSize: CGSize?
-    var receivedBytes = 0
-    var bufferedSeconds: Double = 0
-    var bufferedBytes = 0
-    var isRenewingStream = false
-    var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)?
-    var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)?
+    @ObservationIgnored private let statsLock = NSLock()
+    @ObservationIgnored private var _receivedBytes = 0
+    var receivedBytes: Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _receivedBytes
+    }
+    @ObservationIgnored var bufferedSeconds: Double = 0
+    @ObservationIgnored var bufferedBytes = 0
+    @ObservationIgnored var isRenewingStream = false
+    @ObservationIgnored var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)?
+    @ObservationIgnored var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)?
     /// 带宽跟不上码率、短时间内反复卡顿时调用，由房间层决定是否降清晰度。
-    var onSustainedUnderrun: (@MainActor () -> Void)?
+    @ObservationIgnored var onSustainedUnderrun: (@MainActor () -> Void)?
     /// 音频输出设备断开（例如拔出耳机 / 蓝牙断开）时回调；未设置则自动停止播放。
-    var onAudioRouteLost: (@MainActor () -> Void)?
+    @ObservationIgnored var onAudioRouteLost: (@MainActor () -> Void)?
+    /// iOS 后台纯音频（非画中画）时暂停向视频渲染层入队，避免系统收回硬解管线后反复 resync。
+    @ObservationIgnored private let videoOutputLock = NSLock()
+    @ObservationIgnored private var _isVideoOutputSuspended = false
+    var isVideoOutputSuspended: Bool {
+        get {
+            videoOutputLock.lock()
+            defer { videoOutputLock.unlock() }
+            return _isVideoOutputSuspended
+        }
+        set {
+            videoOutputLock.lock()
+            _isVideoOutputSuspended = newValue
+            videoOutputLock.unlock()
+        }
+    }
     var isMuted = false {
         didSet { audioRenderer.isMuted = isMuted }
     }
@@ -114,10 +135,12 @@ final class FLVLivePlayer {
     /// 统一改用 displayLayer.sampleBufferRenderer
     private var videoRenderer: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
 
-    private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
     /// 当前这次拉流。stop() 要能立刻掐掉 socket，不能干等下一个数据块。
     @ObservationIgnored private let streamLock = NSLock()
     @ObservationIgnored private var activeStream: HTTPChunkStream?
+    /// 渲染器背压事件队列：用 requestMediaDataWhenReady 替代 20ms 轮询。
+    @ObservationIgnored private let readyQueue = DispatchQueue(label: "com.simplelive.player.ready", qos: .userInitiated)
 
     // MARK: 自动重连
     //
@@ -129,13 +152,13 @@ final class FLVLivePlayer {
     //      而播放器本身不认识站点，拿不到新地址。
 
     /// 由房间层注入：同址重试用尽时调用，实现方需重新取流并调用 `resume(url:headers:)`
-    var onNeedsFreshStream: (@MainActor () -> Void)?
+    @ObservationIgnored var onNeedsFreshStream: (@MainActor () -> Void)?
 
     /// 仅稳定播放 30 秒或用户主动重新播放时重置，不因首帧到达清零。
-    @MainActor private var recoveryPolicy = PlaybackRecoveryPolicy()
+    @ObservationIgnored @MainActor private var recoveryPolicy = PlaybackRecoveryPolicy()
 
     @ObservationIgnored private let generationGate = PlaybackGenerationGate()
-    @MainActor private let flushQueue = PlaybackFlushQueue()
+    @ObservationIgnored @MainActor private let flushQueue = PlaybackFlushQueue()
 
     /// Confined to one pull task. MainActor helpers only access it while that task
     /// is suspended awaiting them; teardown never touches an old decode context.
@@ -152,6 +175,8 @@ final class FLVLivePlayer {
         var audioFramesQueued: Int64 = 0
         /// 上一帧的容器时间戳，只用来识别突然的跳变（断流拼接），不拿来当 PTS
         var lastAudioContainerPTS: CMTime?
+        /// 上一已入队音频样本的结束 PTS，防止漂移重锚时向后重叠导致爆音
+        var lastAudioEnd: CMTime?
         /// 首个 tag 时间戳，用于把直播流时间轴重置到 0
         var timestampBase: UInt32?
         var didStartClock = false
@@ -172,11 +197,15 @@ final class FLVLivePlayer {
         var needsSyncSample = false
         /// 同一连接内时间戳大幅回退（推流端重启）：等下一个关键帧，在它上面重新建立时间映射
         var awaitingRebase = false
+        /// 时间轴重启后短时间内过滤残留的旧时间轴高时间戳交错音频包
+        var preRebaseWatermark: UInt32?
+        var postRebaseAudioCount = 0
 
         func resetAudioTimeline() {
             audioTimelineAnchor = nil
             audioFramesQueued = 0
             lastAudioContainerPTS = nil
+            lastAudioEnd = nil
         }
 
         /// 新连接与旧连接时间戳同源：沿用旧的时间映射和音频节拍，
@@ -192,6 +221,7 @@ final class FLVLivePlayer {
             audioTimelineAnchor = previous.audioTimelineAnchor
             audioFramesQueued = previous.audioFramesQueued
             lastAudioContainerPTS = previous.lastAudioContainerPTS
+            lastAudioEnd = previous.lastAudioEnd
         }
     }
 
@@ -316,18 +346,14 @@ final class FLVLivePlayer {
     }
 
     #if DEBUG
-    /// 仅用于验证自动重连：请求接下来的 `count` 次连接各自在首个数据块处断开。
-    ///
-    /// 伪造的是 `URLError.networkConnectionLost`，走与真实断网完全相同的
-    /// `Recovery` 判定路径（→ `retrySameURL`），因此验证到的是真实逻辑，
-    /// 而不是另开的一条测试分支。给 >1 的次数可以把「同址重试用尽 →
-    /// 向房间层索要新地址」的升级路径也走一遍。
     @MainActor
     func simulateStreamDrops(_ count: Int = 1) {
+        statsLock.lock()
         dropBudget = count
+        statsLock.unlock()
     }
 
-    private var dropBudget = 0
+    @ObservationIgnored private var dropBudget = 0
     #endif
 
     /// 诊断用：渲染管线还能不能吃数据、同步器时钟是否在走。
@@ -417,7 +443,9 @@ final class FLVLivePlayer {
     @MainActor
     private func resetAttemptPresentation() {
         recoveryPolicy.beginAttempt()
-        receivedBytes = 0
+        statsLock.lock()
+        _receivedBytes = 0
+        statsLock.unlock()
         videoSize = nil
     }
 
@@ -425,11 +453,20 @@ final class FLVLivePlayer {
         #if os(iOS)
         PlaybackAudioSession.shared.register(
             owner: audioSessionOwner,
-            onInterruptionEnded: { [weak self] in self?.markAudioReset() },
+            onInterruptionBegan: { [weak self] in self?.markAudioReset() },
+            onInterruptionEnded: { [weak self] in self?.handleAudioInterruptionEnded() },
             onRouteLost: { [weak self] in self?.handleAudioRouteLost() }
         )
         PlaybackAudioSession.shared.acquire(audioSessionOwner)
         #endif
+    }
+
+    @MainActor private func handleAudioInterruptionEnded() {
+        markAudioReset()
+        audioRenderer.flush()
+        if isActive, synchronizer.rate == 0 {
+            synchronizer.setRate(1.0, time: synchronizer.currentTime())
+        }
     }
 
     /// 离开播放（用户停止、重连放弃）时把音频会话还回去，否则其他 App 会一直被压声。
@@ -469,7 +506,8 @@ final class FLVLivePlayer {
         while isCurrent(generation) {
             let recovery = await pump(request: request, generation: generation)
             guard isCurrent(generation) else { return }
-            LiveDiagnostics.record("player.streamEnded", fields: ["player": diagnosticID, "recovery": String(describing: recovery), "attempt": String(await currentRetryAttempt())])
+            let retryAttempt = await currentRetryAttempt()
+            LiveDiagnostics.record("player.streamEnded", fields: ["player": diagnosticID, "recovery": String(describing: recovery), "attempt": String(retryAttempt)])
 
             switch recovery {
             case .cancelled:
@@ -575,7 +613,7 @@ final class FLVLivePlayer {
                 if unpublished >= 64 * 1024 {
                     let count = unpublished
                     unpublished = 0
-                    if await publishReceived(count, generation: generation) {
+                    if recordReceived(count, generation: generation) {
                         // Debug 伪造断流：抛真实的网络错误，走与线上完全相同的恢复路径
                         throw URLError(.networkConnectionLost)
                     }
@@ -587,7 +625,7 @@ final class FLVLivePlayer {
                 }
             }
             if unpublished > 0 {
-                _ = await publishReceived(unpublished, generation: generation)
+                _ = recordReceived(unpublished, generation: generation)
             }
             if !isCurrent(generation) { return .cancelled }
             // 流被对端正常关闭。直播不该"正常结束"，通常是 CDN 节点轮换或主播下播，
@@ -663,12 +701,12 @@ final class FLVLivePlayer {
         state = new
     }
 
-    /// 累计已接收字节。返回值是「是否应当在此处中断」——Debug 下用于伪造断流。
-    /// 调用方按几十 KB 合并一次，避免每个 HTTP 分块都跳到主线程。
-    @MainActor
-    private func publishReceived(_ count: Int, generation: UInt64) -> Bool {
+    /// 累计已接收字节，锁保护、不切主线程。返回值仅在 Debug 下用于伪造断流。
+    private func recordReceived(_ count: Int, generation: UInt64) -> Bool {
         guard isCurrent(generation) else { return false }
-        receivedBytes += count
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        _receivedBytes += count
         #if DEBUG
         if dropBudget > 0 {
             dropBudget -= 1
@@ -708,6 +746,7 @@ final class FLVLivePlayer {
         /// The running preparation replaces a dead or silent source rather than a healthy one.
         var preparationRecovers = false
         var preparationNetwork: UInt64 = 0
+        var preparationToken: UInt64 = 0
         var lastDelivery = ProcessInfo.processInfo.systemUptime
         var lastReport: TimeInterval = 0
         var stableSince: TimeInterval?
@@ -737,19 +776,22 @@ final class FLVLivePlayer {
             let path = NetworkPathMonitor.shared.snapshot()
             if path.generation != network.generation {
                 LiveDiagnostics.record("buffer.networkChanged", fields: ["player": diagnosticID, "satisfied": String(path.satisfied)])
+                // 无论切到新网络还是离线，立即作废旧链路上的准备任务，避免旧结果在取消竞态后落入 mailbox。
+                if let existing = preparation {
+                    existing.cancel()
+                    preparation = nil
+                    preparationRecovers = false
+                    preparationToken += 1
+                    await mailbox.invalidate(nextToken: preparationToken)
+                    if let discarded = await mailbox.take(), case .ready(let replacement) = discarded {
+                        replacement.source.cancel()
+                        sources.remove(replacement.source)
+                    }
+                }
                 // The old socket is bound to the previous interface; renew now instead of waiting for it to time out.
                 if path.satisfied {
                     policy.networkChanged()
                     networkRenewal = true
-                    if let existing = preparation {
-                        existing.cancel()
-                        preparation = nil
-                        preparationRecovers = false
-                        if let discarded = await mailbox.take(), case .ready(let replacement) = discarded {
-                            replacement.source.cancel()
-                            sources.remove(replacement.source)
-                        }
-                    }
                 }
                 network = path
             }
@@ -855,7 +897,9 @@ final class FLVLivePlayer {
                     : brokenSource ? "decode" : stalled ? "stalled" : "renewal"
                 preparationRecovers = recovering || networkRenewal
                 preparationNetwork = network.generation
+                preparationToken += 1
                 let expectedNetwork = preparationNetwork
+                let expectedToken = preparationToken
                 networkRenewal = false
                 LiveDiagnostics.record("buffer.prepare", fields: ["player": diagnosticID,
                     "sourceAge": String(now - source.startedAt), "attempt": String(policy.attempts),
@@ -885,8 +929,11 @@ final class FLVLivePlayer {
                             if ready.ended { throw ready.error ?? LivePlayerError.network("备用直播连接提前结束") }
                             if ready.ready || ready.seconds >= minimumSeconds {
                                 try Task.checkCancellation()
-                                guard NetworkPathMonitor.shared.snapshot().generation == expectedNetwork else { return }
-                                await mailbox.put(.ready(ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)))
+                                guard NetworkPathMonitor.shared.snapshot().generation == expectedNetwork else {
+                                    await mailbox.put(.failed("网络已切换"), token: expectedToken)
+                                    return
+                                }
+                                await mailbox.put(.ready(ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)), token: expectedToken)
                                 published = true
                                 return
                             }
@@ -899,9 +946,9 @@ final class FLVLivePlayer {
                     } catch {
                         guard !Task.isCancelled, self.isCurrent(generation) else { return }
                         if case .giveUp(let reason) = self.classify(error) {
-                            await mailbox.put(.giveUp(reason))
+                            await mailbox.put(.giveUp(reason), token: expectedToken)
                         } else {
-                            await mailbox.put(.failed(error.localizedDescription))
+                            await mailbox.put(.failed(error.localizedDescription), token: expectedToken)
                         }
                     }
                 }
@@ -931,7 +978,7 @@ final class FLVLivePlayer {
                         do {
                             unpublished += tag.payload.count
                             if unpublished >= 64 * 1024 {
-                                _ = await publishReceived(unpublished, generation: generation)
+                                _ = recordReceived(unpublished, generation: generation)
                                 unpublished = 0
                             }
                             try await handle(tag, context: context, generation: generation)
@@ -1084,14 +1131,15 @@ final class FLVLivePlayer {
 
     private func relativeTime(_ timestamp: UInt32, offsetMS: Int32 = 0, context: DecodeContext) -> CMTime {
         let base = context.timestampBase ?? 0
-        let relative = Int64(timestamp >= base ? timestamp - base : 0) + Int64(offsetMS)
-        return CMTimeAdd(context.timeOffset, CMTime(value: max(0, relative), timescale: Self.timescale))
+        let relative = (Int64(timestamp) - Int64(base)) + Int64(offsetMS)
+        let shifted = CMTimeAdd(context.timeOffset, CMTime(value: relative, timescale: Self.timescale))
+        return CMTimeMaximum(.zero, shifted)
     }
 
     private func handleVideo(_ tag: FLVTag, context: DecodeContext, generation: UInt64) async throws {
         guard let video = FLVVideoTag(payload: tag.payload) else {
-            // 非 H.264（例如 HEVC）在此被识别；截断或未知包类型的 H.264 tag 只丢这一个
-            if let header = FLVVideoTag.Header(payload: tag.payload), !header.isAVC {
+            // FLV command frame (frameType == 5) 忽略即可；非 H.264（例如 HEVC）抛出不支持
+            if let header = FLVVideoTag.Header(payload: tag.payload), !header.isCommandFrame, !header.isAVC {
                 throw LivePlayerError.unsupportedCodec
             }
             return
@@ -1156,6 +1204,8 @@ final class FLVLivePlayer {
 
     /// 在新时间轴的关键帧上重建映射：接在已排队媒体之后，时钟不归零、画面不黑屏。
     private func rebaseTimeline(at timestamp: UInt32, context: DecodeContext, generation: UInt64) async {
+        context.preRebaseWatermark = context.lastAudioTimestamp ?? context.lastVideoTimestamp
+        context.postRebaseAudioCount = 0
         context.timeOffset = await handoffOffset(after: context.lastQueuedEnd, generation: generation)
         context.timestampBase = timestamp
         context.decodeOnlyThrough = nil
@@ -1190,6 +1240,16 @@ final class FLVLivePlayer {
                 if tag.timestamp <= through { return }
                 context.dropAudioThrough = nil
             }
+            // 时间轴重启后短时间内可能仍有旧时间轴的高时间戳交错音频，丢弃以免把 PTS 拉到数百秒之后
+            if context.preRebaseWatermark != nil {
+                let base = Int64(context.timestampBase ?? 0)
+                if Int64(tag.timestamp) > base + 60_000 { return }
+                context.postRebaseAudioCount += 1
+                if context.postRebaseAudioCount >= 10 {
+                    context.preRebaseWatermark = nil
+                    context.postRebaseAudioCount = 0
+                }
+            }
             // 时间轴重开：等视频在新关键帧上重建映射，旧基准下的音频会全挤到 0 点
             if let last = context.lastAudioTimestamp, Int64(tag.timestamp) < Int64(last) - Self.timelineRestartMS {
                 context.awaitingRebase = true
@@ -1214,16 +1274,21 @@ final class FLVLivePlayer {
         context.lastAudioContainerPTS = container
 
         let scale = CMTimeScale(context.audioSampleRate)
+        let frameDuration = CMTime(value: 1024, timescale: scale)
         if let anchor = context.audioTimelineAnchor {
             let pts = CMTimeAdd(anchor, CMTime(value: context.audioFramesQueued * 1024, timescale: scale))
             if abs(CMTimeSubtract(pts, container).seconds) <= Self.audioDriftTolerance {
                 context.audioFramesQueued += 1
+                context.lastAudioEnd = CMTimeAdd(pts, frameDuration)
                 return pts
             }
         }
-        context.audioTimelineAnchor = container
+        // 重锚时不得向后跳入上一已排队音频帧的时间范围，否则会重叠产生爆音
+        let anchored = context.lastAudioEnd.map { CMTimeMaximum(container, $0) } ?? container
+        context.audioTimelineAnchor = anchored
         context.audioFramesQueued = 1
-        return container
+        context.lastAudioEnd = CMTimeAdd(anchored, frameDuration)
+        return anchored
     }
 
     /// 让硬件采样率尽量跟上流的采样率。
@@ -1366,6 +1431,20 @@ final class FLVLivePlayer {
     private func enqueueVideo(_ sample: CMSampleBuffer, isKeyframe: Bool, displayable: Bool = true,
                               context: DecodeContext, generation: UInt64) async {
         guard isCurrent(generation) else { return }
+        if isVideoOutputSuspended {
+            // iOS 后台纯音频（非画中画）时跳过视频渲染层入队，防止系统收回硬解器后无限触发 resync 断音。
+            context.needsSyncSample = true
+            if displayable {
+                context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd,
+                    CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample), CMTime(seconds: 1.0 / 60, preferredTimescale: 60000)))
+                if context.continuous && context.clockNeedsResume {
+                    await continueBufferedClock(context: context, generation: generation)
+                    context.clockNeedsResume = false
+                }
+                if !context.didStartClock { await startClockIfNeeded(context: context, generation: generation) }
+            }
+            return
+        }
         let renderer = videoRenderer
         // 解码器被系统收回（后台、资源不足）时渲染器进入 failed，flush 后参考帧都没了。
         // 下一个关键帧之前的帧解不出来，送进去只会花屏或继续失败。
@@ -1444,14 +1523,83 @@ final class FLVLivePlayer {
         }
     }
 
-    /// The renderer is only "not ready" while it already holds a full queue, so a
-    /// 20 ms check cannot starve it; this is the steady state of every playing room.
+    /// 一次性线程安全唤醒器，配合 requestMediaDataWhenReady 替代 20ms 轮询。
+    private final class ReadyWaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var finished = false
+
+        func attach(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished { return false }
+            self.continuation = continuation
+            return true
+        }
+
+        func finish() -> Bool {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return false
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume()
+            return true
+        }
+    }
+
+    private struct SendableBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
+    private final class WeakBox<T: AnyObject>: @unchecked Sendable {
+        weak var value: T?
+        init(_ value: T) { self.value = value }
+    }
+
+    /// 事件驱动背压等待：仅当渲染器队列腾出空位、超时或任务取消时唤醒，不再每 20ms 轮询空转 CPU。
     private func waitForRoom(_ renderer: any AVQueuedSampleBufferRendering, generation: UInt64,
                              limit: Duration = .milliseconds(1500)) async {
-        let deadline = ContinuousClock.now + limit
-        while isCurrent(generation), !renderer.isReadyForMoreMediaData, ContinuousClock.now < deadline {
-            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+        guard isCurrent(generation), !renderer.isReadyForMoreMediaData else { return }
+        let waiter = ReadyWaiter()
+        let queue = readyQueue
+        let rendererBox = SendableBox(value: renderer)
+        let weakSelf = WeakBox(self)
+        let timeoutTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: limit)
+            queue.async {
+                if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+            }
         }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if !waiter.attach(continuation) {
+                    continuation.resume()
+                    return
+                }
+                queue.async {
+                    guard let player = weakSelf.value, player.isCurrent(generation), !rendererBox.value.isReadyForMoreMediaData else {
+                        if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+                        return
+                    }
+                    rendererBox.value.requestMediaDataWhenReady(on: queue) {
+                        let done = weakSelf.value?.isCurrent(generation) != true || rendererBox.value.isReadyForMoreMediaData
+                        if done, waiter.finish() {
+                            rendererBox.value.stopRequestingMediaData()
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            queue.async {
+                if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+            }
+        }
+        timeoutTask.cancel()
     }
 
     @MainActor
@@ -1467,18 +1615,23 @@ final class FLVLivePlayer {
         #endif
         context.didStartClock = false
         context.didReceiveKeyframe = false
+        context.clockNeedsResume = false
         context.timestampBase = nil
         context.timeOffset = .zero
         context.lastQueuedEnd = .zero
+        context.lastVideoTimestamp = nil
+        context.lastAudioTimestamp = nil
         context.decodeOnlyThrough = nil
         context.dropAudioThrough = nil
         context.needsSyncSample = false
         context.awaitingRebase = false
+        context.preRebaseWatermark = nil
+        context.postRebaseAudioCount = 0
         context.resetAudioTimeline()
         resyncCount += 1
     }
 
-    private(set) var resyncCount = 0
+    @ObservationIgnored private(set) var resyncCount = 0
 
     @MainActor
     private func continueBufferedClock(context: DecodeContext, generation: UInt64) {

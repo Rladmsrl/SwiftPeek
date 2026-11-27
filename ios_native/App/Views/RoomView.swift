@@ -32,6 +32,8 @@ struct RoomView: View {
 
     @State private var sceneContext = PlayerSceneContext()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(AppSettings.self) private var settings
     @Environment(LibraryStore.self) private var library
     @Environment(Router.self) private var router
@@ -141,9 +143,9 @@ struct RoomView: View {
         }
         .onDisappear {
             controlsHideTask?.cancel()
-            if multiWatch.isPresented { pip.detach(); return }
-            // 全屏时没有 Tab 栏，只有深链会切走页面；无论是否切 Tab 都要恢复方向
+            // 全屏时无论进入多画面还是深链切走，都要先恢复方向与系统栏状态
             if isFullscreen { exitFullscreen() }
+            if multiWatch.isPresented { pip.detach(); return }
 
             // 切 Tab 只是界面被盖住，人还在 App 里浏览——不该停流，
             // 否则切回来要整套重新拉（详情 + 签名 + 取流 + 弹幕重连）。
@@ -162,7 +164,15 @@ struct RoomView: View {
         .onChange(of: settings.backgroundAudio) { _, enabled in
             if !multiWatch.owns(playback) { playback.setBackgroundAudio(enabled) }
         }
-        .onChange(of: player.state) { pip.invalidatePlaybackState() }
+        .onChange(of: player.state) {
+            pip.invalidatePlaybackState()
+            if player.state == .playing { resetControlsTimer() }
+            else if !player.isActive { controlsHideTask?.cancel(); controlsVisible = true }
+        }
+        .onChange(of: voiceOver) { _, enabled in
+            if enabled { controlsHideTask?.cancel(); controlsVisible = true }
+            else { resetControlsTimer() }
+        }
         .onChange(of: playback.isWorking) { pip.invalidatePlaybackState() }
         .onChange(of: scenePhase) { _, phase in
             if !multiWatch.owns(playback) { handleScenePhase(phase) }
@@ -187,6 +197,11 @@ struct RoomView: View {
                     volume: $player.volume, hud: $hud, sceneContext: sceneContext,
                     isLocked: isLocked, onSingleTap: toggleControls, onDoubleTap: togglePlayback
                 )
+            } else {
+                Color.clear
+                    .contentShape(.rect)
+                    .onTapGesture(count: 2) { togglePlayback() }
+                    .onTapGesture { toggleControls() }
             }
             playerStatusOverlay
             if let hud { PlayerHUDView(hud: hud) }
@@ -200,16 +215,22 @@ struct RoomView: View {
                         fullscreenChrome
                     }
                 }
-            } else {
+            } else if controlsVisible || !player.isActive {
                 VStack {
                     Spacer(minLength: 0)
                     controlBar
                 }
+                .background(alignment: .bottom) {
+                    LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 84)
+                        .allowsHitTesting(false)
+                }
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: controlsVisible)
-        .animation(.easeInOut(duration: 0.2), value: isLocked)
+        .environment(\.colorScheme, .dark)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isLocked)
         .onChange(of: fillsVideo, initial: true) { _, fill in
             player.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         }
@@ -337,6 +358,16 @@ struct RoomView: View {
             }
             .buttonStyle(.glassProminent)
 
+        case .idle where store.detail?.isLiving == true && store.currentStreamURL == nil:
+            // 接口返回开播但未返回清晰度或播放线路，提供重试入口避免黑屏无响应
+            VStack(spacing: 10) {
+                Text("未获取到可用清晰度或线路")
+                    .font(.caption)
+                Button("重试") { playback.play() }
+                    .buttonStyle(.glass)
+            }
+            .foregroundStyle(.white)
+
         case .connecting, .buffering:
             VStack(spacing: 10) {
                 ProgressView()
@@ -410,6 +441,12 @@ struct RoomView: View {
 
     private func inlineControlRow(expanded: Bool, showsFullscreen: Bool = true) -> some View {
         HStack(spacing: 8) {
+            Button {
+                togglePlayback()
+            } label: {
+                Image(systemName: (player.isActive || playback.isWorking) ? "pause.fill" : "play.fill")
+            }
+            .accessibilityLabel((player.isActive || playback.isWorking) ? "停止播放" : "开始播放")
             danmakuToggleButton
             Button {
                 pendingRooms = []
@@ -689,7 +726,7 @@ struct RoomView: View {
     }
 
     private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             controlsVisible.toggle()
         }
         if controlsVisible { resetControlsTimer() }
@@ -743,15 +780,15 @@ struct RoomView: View {
     /// 控制条 4 秒无操作自动隐藏；任何一次交互都把计时重置
     private func resetControlsTimer() {
         controlsHideTask?.cancel()
-        guard isFullscreen, !showingDanmakuSettings else { return }
+        guard !showingDanmakuSettings, !voiceOver, player.isActive else { return }
         #if DEBUG
         // 截图校验时关掉自动隐藏，否则控制条是否出现取决于抓图时机
         if UserDefaults.standard.bool(forKey: "keepControls") { return }
         #endif
         controlsHideTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
+            guard !Task.isCancelled, player.isActive, !showingDanmakuSettings, !voiceOver else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { controlsVisible = false }
         }
     }
 
@@ -821,9 +858,13 @@ struct RoomView: View {
             Label(Theme.formatHot(online), systemImage: "flame")
                 .fixedSize(horizontal: true, vertical: false)
         }
-        if let duration = store.detail?.liveDuration {
-            Label("已播 " + Theme.formatDuration(duration), systemImage: "clock")
-                .fixedSize(horizontal: true, vertical: false)
+        if store.detail?.liveDuration != nil {
+            TimelineView(.periodic(from: .now, by: 60)) { _ in
+                if let duration = store.detail?.liveDuration {
+                    Label("已播 " + Theme.formatDuration(duration), systemImage: "clock")
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
     }
 }
@@ -835,6 +876,8 @@ struct RoomView: View {
 private struct RoomDanmakuList: View {
     let store: RoomStore
     let isActive: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var following = true
 
     var body: some View {
         let messages = isActive ? store.messages : []
@@ -847,13 +890,14 @@ private struct RoomDanmakuList: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .frame(minWidth: 52, alignment: .leading)
+                                .frame(minWidth: 44, maxWidth: 88, alignment: .leading)
                             Text(message.message)
                                 .font(.callout)
-                                .foregroundStyle(message.color.listForeground)
+                                .foregroundStyle(message.color.listForeground(for: colorScheme))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                         }
+                        .accessibilityElement(children: .combine)
                         .id(message.id)
                     }
                 }
@@ -868,25 +912,35 @@ private struct RoomDanmakuList: View {
                         .padding(.top, 40)
                 }
             }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                let maxOffset = max(0, geometry.contentSize.height - geometry.containerSize.height)
+                return maxOffset - geometry.contentOffset.y <= 48
+            } action: { _, nearBottom in
+                following = nearBottom
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !following, let lastID = messages.last?.id {
+                    Button {
+                        following = true
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .glassEffect(.regular.tint(Theme.accent).interactive(), in: .capsule)
+                    .padding(14)
+                }
+            }
             .onChange(of: messages.last?.id) { _, newValue in
-                guard let newValue else { return }
+                guard following, let newValue else { return }
                 // 不做动画：热门房一批弹幕就会滚一次，动画会把主线程占住
                 proxy.scrollTo(newValue, anchor: .bottom)
             }
         }
-    }
-}
-
-extension LiveMessageColor {
-    /// 弹幕列表用前景色。
-    ///
-    /// 斗鱼绝大多数弹幕是纯白（#FFFFFF），直接用原色在浅色列表背景上完全不可读，
-    /// 因此近白色回退为随深浅模式自适应的主文本色；彩色弹幕保留原色作为身份标识。
-    var listForeground: Color {
-        if r > 225, g > 225, b > 225 {
-            return .primary
-        }
-        return Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
     }
 }
 

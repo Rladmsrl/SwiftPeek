@@ -18,6 +18,7 @@ final class MacFloatingVideoController: NSObject, NSWindowDelegate {
 
     func start(layer: CALayer, size: CGSize?, settings: AppSettings,
                isPlaying: @escaping () -> Bool, togglePlayback: @escaping () -> Void,
+               isMuted: (() -> Bool)? = nil, toggleMute: (() -> Void)? = nil,
                snapshot: @escaping () -> PiPDanmakuSnapshot) {
         guard !isActive, let parent = layer.superlayer else { return }
         inlineLayer = parent
@@ -31,7 +32,7 @@ final class MacFloatingVideoController: NSObject, NSWindowDelegate {
                               styleMask: [.borderless, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
         created.title = "SwiftPeek · 画中画"
         created.isReleasedWhenClosed = false
-        created.level = settings.data.floatingWindowOnTop ? .floating : .normal
+        created.level = settings.floatingWindowOnTop ? .floating : .normal
         created.hidesOnDeactivate = false
         created.isMovableByWindowBackground = false
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -45,6 +46,8 @@ final class MacFloatingVideoController: NSObject, NSWindowDelegate {
         created.contentView = NSHostingView(rootView: FloatingPlayerView(
             layer: layer, settings: settings, isPlaying: isPlaying, snapshot: snapshot,
             togglePlayback: togglePlayback,
+            isMuted: isMuted,
+            toggleMute: toggleMute,
             setPinned: { [weak created] in created?.level = $0 ? .floating : .normal },
             restore: { [weak self] in self?.stop(); self?.onRestore?() },
             close: { [weak self] in self?.stop() }
@@ -52,6 +55,10 @@ final class MacFloatingVideoController: NSObject, NSWindowDelegate {
         isActive = true
         onStateChange?(true)
         created.orderFrontRegardless()
+    }
+
+    isolated deinit {
+        finish(closeWindow: true)
     }
 
     func stop() { finish(closeWindow: true) }
@@ -112,6 +119,8 @@ private struct FloatingPlayerView: View {
     let isPlaying: () -> Bool
     let snapshot: () -> PiPDanmakuSnapshot
     let togglePlayback: () -> Void
+    let isMuted: (() -> Bool)?
+    let toggleMute: (() -> Void)?
     let setPinned: (Bool) -> Void
     let restore: () -> Void
     let close: () -> Void
@@ -128,6 +137,12 @@ private struct FloatingPlayerView: View {
                     HStack(spacing: 8) {
                         control("xmark", label: "关闭画中画", action: close)
                         Spacer(minLength: 0)
+                        if let isMuted, let toggleMute {
+                            let muted = isMuted()
+                            control(muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                    label: muted ? "取消静音" : "静音",
+                                    active: muted, action: toggleMute)
+                        }
                         control(settings.pictureInPictureDanmaku ? "text.bubble.fill" : "text.bubble",
                                 label: "小窗弹幕", active: settings.pictureInPictureDanmaku) {
                             settings.pictureInPictureDanmaku.toggle()
@@ -164,7 +179,7 @@ private struct FloatingPlayerView: View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
                 .frame(width: 32, height: 32).contentShape(.circle)
-        }.buttonStyle(.plain).foregroundStyle(active ? .cyan : .white)
+        }.buttonStyle(.plain).foregroundStyle(active ? Theme.accent : .white)
             .glassEffect(.regular.interactive(), in: .circle)
             .help(label).accessibilityLabel(label)
             .accessibilityAddTraits(active ? [.isSelected] : [])

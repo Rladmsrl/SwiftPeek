@@ -69,5 +69,8 @@ struct FollowTransferTests {
         for room in invalid {
             #expect(throws: FollowTransferError.self) { try FollowTransferDocument(rooms: [room]).encoded() }
         }
+        let relative = FollowTransferRoom(roomID: "1", userName: "主播", title: "标题", avatar: "//apic.example.com/a.png")
+        #expect(relative.avatar == "https://apic.example.com/a.png")
+        #expect(throws: Never.self) { _ = try FollowTransferDocument(rooms: [relative]).encoded() }
     }
 }

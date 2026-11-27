@@ -88,30 +88,30 @@ public actor DouyuDanmakuClient: LiveDanmakuClient {
     }
 
     private func joinRoom() async {
-        await socket.send(DouyuPacket.encode("type@=loginreq/roomid@=\(roomID)/"))
-        await socket.send(DouyuPacket.encode("type@=joingroup/rid@=\(roomID)/gid@=-9999/"))
+        guard await socket.send(DouyuPacket.encode("type@=loginreq/roomid@=\(roomID)/")) else { return }
+        _ = await socket.send(DouyuPacket.encode("type@=joingroup/rid@=\(roomID)/gid@=-9999/"))
     }
 
     private func decode(_ data: Data) {
         for raw in DouyuPacket.decode(data) {
-            let value = DouyuSTT.parse(raw)
-            guard let type = value.string("type") else { continue }
-            switch type {
-            case "chatmsg":
-                // dms 缺失的是异常弹幕，Dart 版同样直接丢弃
-                guard value.has("dms") else { continue }
-                lazy var flat = DouyuSTT.flatFields(raw)
-                let userName = value.string("nn") ?? flat["nn"] ?? ""
-                let text = value.string("txt") ?? flat["txt"] ?? ""
+            // 热门房大量非弹幕协议帧（礼物、进房、榜单等），先快筛再解析，减少无谓 STT 递归开销。
+            guard raw.contains("type@=chatmsg") else { continue }
+            // 单帧内含 "//" 分隔的对象数组或空字段时，按数组元素与扁平字段兼容提取，避免误丢弹幕。
+            let fragments = raw.contains("//") ? raw.components(separatedBy: "//").filter { !$0.isEmpty } : [raw]
+            for fragment in fragments {
+                guard fragment.contains("type@=chatmsg") else { continue }
+                let flat = DouyuSTT.flatFields(fragment)
+                guard flat["type"] == "chatmsg", flat["dms"] != nil else { continue }
+                let userName = flat["nn"] ?? ""
+                let text = flat["txt"] ?? ""
+                let colorCode = flat["col"].flatMap(Int.init) ?? 0
                 let message = LiveMessage(
                     kind: .chat,
                     userName: userName,
                     message: text,
-                    color: Self.color(for: value.int("col") ?? 0)
+                    color: Self.color(for: colorCode)
                 )
                 continuation.yield(.message(message))
-            default:
-                continue
             }
         }
     }

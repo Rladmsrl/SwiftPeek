@@ -53,10 +53,16 @@ public struct JSON: @unchecked Sendable {
     public var stringValue: String { string ?? "" }
 
     public var int: Int? {
-        if let n = raw as? NSNumber { return n.intValue }
+        if let n = raw as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d >= Double(Int.min), d < Double(Int.max) else { return nil }
+            return n.intValue
+        }
         if let s = raw as? String {
             if let i = Int(s) { return i }
-            if let d = Double(s) { return Int(d) }
+            if let d = Double(s), d.isFinite, d >= Double(Int.min), d < Double(Int.max) {
+                return Int(d)
+            }
         }
         return nil
     }
@@ -117,6 +123,10 @@ public actor HTTPClient {
         self.session = URLSession(configuration: config)
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     private func makeRequest(
         url: String,
         query: [String: String],
@@ -130,6 +140,10 @@ public actor HTTPClient {
             var items = components.queryItems ?? []
             items.append(contentsOf: query.map { URLQueryItem(name: $0.key, value: $0.value) })
             components.queryItems = items
+            // URLQueryItem 不转义 '+'，部分接口按 application/x-www-form-urlencoded 解析会把它当成空格
+            if let encoded = components.percentEncodedQuery, encoded.contains("+") {
+                components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+            }
         }
         guard let finalURL = components.url else {
             throw LiveCoreError("无法拼接请求地址：\(url)")

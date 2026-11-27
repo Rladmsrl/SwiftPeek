@@ -139,10 +139,14 @@ public struct DouyuPacket: Sendable {
                 _ = try reader.readUInt8()          // reserved
 
                 let bodyLength = Int(fullLength) - headerOverhead
-                guard bodyLength > 0, bodyLength <= reader.remaining else { break }
+                guard bodyLength >= 0, bodyLength + 1 <= reader.remaining else { break }
 
+                if bodyLength == 0 {
+                    _ = try reader.readUInt8()      // 结尾固定 0
+                    continue
+                }
                 let bytes = try reader.readBytes(bodyLength)
-                _ = try? reader.readUInt8()         // 结尾固定 0
+                _ = try reader.readUInt8()          // 结尾固定 0
 
                 if let text = String(bytes: bytes, encoding: .utf8) {
                     messages.append(text)
