@@ -190,8 +190,8 @@ struct ReplayView: View {
     }
 
     var body: some View {
-        AdaptivePlaybackContainer(fullscreen: isFullscreen) {
-            playerSurface(fullscreen: isFullscreen)
+        AdaptivePlaybackContainer(fullscreen: isFullscreen) { controlsInsets in
+            playerSurface(fullscreen: isFullscreen, controlsInsets: controlsInsets)
         } companion: {
             PlaybackCompanion {
                 infoSection
@@ -301,7 +301,7 @@ struct ReplayView: View {
 
     // MARK: 播放区
 
-    private func playerSurface(fullscreen: Bool) -> some View {
+    private func playerSurface(fullscreen: Bool, controlsInsets: EdgeInsets) -> some View {
         @Bindable var player = player
         return ZStack {
             Color.black
@@ -314,7 +314,8 @@ struct ReplayView: View {
                                    clearToken: feed.clearToken, isPaused: !player.isPlaying)
                 }
                 .id(session.hashID)
-                    .allowsHitTesting(false)
+                .padding(.top, controlsInsets.top)
+                .allowsHitTesting(false)
             }
             if fullscreen {
                 PlayerGestureSurface(volume: $player.volume, hud: $hud, sceneContext: sceneContext, isLocked: isLocked,
@@ -331,8 +332,9 @@ struct ReplayView: View {
                     replayLockToggle
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .padding(.leading, 16)
+                        .padding(controlsInsets)
                 } else {
-                    controlsOverlay(fullscreen: fullscreen).transition(.opacity)
+                    controlsOverlay(fullscreen: fullscreen, controlsInsets: controlsInsets).transition(.opacity)
                 }
             }
         }
@@ -399,7 +401,7 @@ struct ReplayView: View {
         }.foregroundStyle(.white)
     }
 
-    private func controlsOverlay(fullscreen: Bool) -> some View {
+    private func controlsOverlay(fullscreen: Bool, controlsInsets: EdgeInsets) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if fullscreen {
@@ -477,6 +479,7 @@ struct ReplayView: View {
         .padding(.horizontal, fullscreen ? 20 : 12)
         .padding(.top, fullscreen ? 12 : 10)
         .padding(.bottom, fullscreen ? 6 : 2)
+        .padding(fullscreen ? controlsInsets : EdgeInsets())
         .background {
             VStack(spacing: 0) {
                 LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom).frame(height: 70)

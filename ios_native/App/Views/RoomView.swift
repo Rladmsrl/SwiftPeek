@@ -50,8 +50,8 @@ struct RoomView: View {
     private var isFollowed: Bool { library.isFollowed(store.detail?.roomID ?? roomID) }
 
     var body: some View {
-        AdaptivePlaybackContainer(fullscreen: isFullscreen) {
-            playerSurface
+        AdaptivePlaybackContainer(fullscreen: isFullscreen) { controlsInsets in
+            playerSurface(controlsInsets: controlsInsets)
         } companion: {
             PlaybackCompanion {
                 infoSection
@@ -181,7 +181,7 @@ struct RoomView: View {
 
     // MARK: - 稳定的播放器宿主
 
-    private var playerSurface: some View {
+    private func playerSurface(controlsInsets: EdgeInsets) -> some View {
         @Bindable var player = player
         return ZStack {
             Color.black
@@ -190,6 +190,7 @@ struct RoomView: View {
             if !multiWatch.owns(playback) {
                 LiveDanmakuLayer(store: store, settings: store.danmakuRenderSettings,
                                  isVisible: store.isDanmakuVisible)
+                    .padding(.top, controlsInsets.top)
             }
 
             if isFullscreen {
@@ -211,8 +212,10 @@ struct RoomView: View {
                         lockToggle
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                             .padding(.leading, 16)
+                            .padding(controlsInsets)
                     } else {
                         fullscreenChrome
+                            .padding(controlsInsets)
                     }
                 }
             } else if controlsVisible || !player.isActive {

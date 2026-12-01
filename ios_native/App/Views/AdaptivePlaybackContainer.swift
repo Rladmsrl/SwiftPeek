@@ -1,48 +1,64 @@
 import SwiftUI
 import SimpleLiveKit
+import UIKit
 
 /// Both children retain their identity across resizing, folding and fullscreen.
 /// In particular the UIKit video host is never replaced by a second host.
 struct AdaptivePlaybackContainer<Video: View, Companion: View>: View {
     let fullscreen: Bool
-    @ViewBuilder var video: () -> Video
+    @ViewBuilder var video: (EdgeInsets) -> Video
     @ViewBuilder var companion: () -> Companion
+    @State private var windowSafeArea: UIEdgeInsets = .zero
+    @Environment(\.layoutDirection) private var layoutDirection
 
     var body: some View {
-        GeometryReader { geometry in
-            let layout = layout(in: geometry)
-            PlaybackPaneLayout(size: geometry.size, layout: layout) {
-                video()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .contentShape(.rect)
-                    // A collapsed UIKit scroll/list pane can retain its old hit
-                    // region. Keep player controls above it without replacing the host.
-                    .zIndex(1)
+        ZStack {
+            // Stay inside the safe area so UIKit delivers safeAreaInsetsDidChange on every
+            // rotation, fold/unfold, or status-bar transition while reading window-level insets.
+            WindowSafeAreaReader(insets: $windowSafeArea)
+                .allowsHitTesting(false)
 
-                companion()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .contentShape(.rect)
-                    .opacity(layout.companion.isEmpty ? 0 : 1)
-                    .allowsHitTesting(!layout.companion.isEmpty)
-                    .accessibilityHidden(layout.companion.isEmpty)
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            #if DEBUG
-            .onChange(of: layout, initial: true) { _, value in
-                var fields = [
-                    "container": String(describing: geometry.size),
-                    "video": String(describing: value.video),
-                    "companion": String(describing: value.companion),
-                    "fullscreen": String(fullscreen)
-                ]
-                if #available(iOS 27.1, *) {
-                    fields["divisions"] = String(describing: geometry.reservedRegions(kind: .division).filter(\.isActive).map(\.frame))
+            GeometryReader { geometry in
+                let layout = layout(in: geometry)
+                let controlsInsets = controlsInsets(for: layout)
+                PlaybackPaneLayout(size: geometry.size, layout: layout) {
+                    video(controlsInsets)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .contentShape(.rect)
+                        // A collapsed UIKit scroll/list pane can retain its old hit
+                        // region. Keep player controls above it without replacing the host.
+                        .zIndex(1)
+
+                    companion()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .contentShape(.rect)
+                        .opacity(layout.companion.isEmpty ? 0 : 1)
+                        .allowsHitTesting(!layout.companion.isEmpty)
+                        .accessibilityHidden(layout.companion.isEmpty)
                 }
-                LiveDiagnostics.record("ui.playbackLayout", fields: fields)
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                #if DEBUG
+                .onChange(of: layout, initial: true) { _, value in
+                    var fields = [
+                        "container": String(describing: geometry.size),
+                        "video": String(describing: value.video),
+                        "companion": String(describing: value.companion),
+                        "safeControls": String(describing: value.safeControls),
+                        "fullscreen": String(fullscreen)
+                    ]
+                    if #available(iOS 27.1, *) {
+                        fields["divisions"] = String(describing: geometry.reservedRegions(kind: .division).filter(\.isActive).map(\.frame))
+                        fields["occlusions"] = String(describing: geometry.reservedRegions(kind: .occlusion).filter(\.isActive).map(\.frame))
+                    }
+                    LiveDiagnostics.record("ui.playbackLayout", fields: fields)
+                }
+                #endif
             }
-            #endif
+            // Fullscreen video extends edge-to-edge (ignoring hidden Duo side-bar / safe-area insets)
+            // while interactive controls receive `controlsInsets` from `layout.safeControls`.
+            .ignoresSafeArea(fullscreen ? .all : [])
         }
         // 只在内容区内铺分隔色（视频与面板之间的 1pt 缝），不延伸到导航栏和标签栏后面
         .background(fullscreen ? Color.black : Color(uiColor: .separator), ignoresSafeAreaEdges: [])
@@ -52,17 +68,87 @@ struct AdaptivePlaybackContainer<Video: View, Companion: View>: View {
     }
 
     private func layout(in geometry: GeometryProxy) -> PlaybackLayout {
+        let safeArea: CGRect? = fullscreen ? CGRect(
+            x: windowSafeArea.left,
+            y: windowSafeArea.top,
+            width: max(0, geometry.size.width - windowSafeArea.left - windowSafeArea.right),
+            height: max(0, geometry.size.height - windowSafeArea.top - windowSafeArea.bottom)
+        ) : nil
         if #available(iOS 27.1, *) {
-            // GeometryReader already respects the safe area. Reserved-region
-            // frames use these same local coordinates; don't subtract insets again.
+            // Reserved-region frames use this GeometryReader's local coordinates.
             func frames(_ kind: ReservedRegion.Kind) -> [CGRect] {
                 // frame already includes the margins for interactive content.
                 geometry.reservedRegions(kind: kind).filter(\.isActive).map(\.frame)
             }
-            return PlaybackLayout(size: geometry.size, fullscreen: fullscreen,
+            return PlaybackLayout(size: geometry.size, fullscreen: fullscreen, safeArea: safeArea,
                                   divisions: frames(.division), occlusions: frames(.occlusion))
         }
-        return PlaybackLayout(size: geometry.size, fullscreen: fullscreen)
+        return PlaybackLayout(size: geometry.size, fullscreen: fullscreen, safeArea: safeArea)
+    }
+
+    private func controlsInsets(for layout: PlaybackLayout) -> EdgeInsets {
+        guard fullscreen, !layout.video.isEmpty, !layout.safeControls.isEmpty else { return EdgeInsets() }
+        let top = max(0, layout.safeControls.minY - layout.video.minY)
+        let left = max(0, layout.safeControls.minX - layout.video.minX)
+        let bottom = max(0, layout.video.maxY - layout.safeControls.maxY)
+        let right = max(0, layout.video.maxX - layout.safeControls.maxX)
+        let isRTL = layoutDirection == .rightToLeft
+        return EdgeInsets(
+            top: top,
+            leading: isRTL ? right : left,
+            bottom: bottom,
+            trailing: isRTL ? left : right
+        )
+    }
+}
+
+/// Reads the hosting window's hardware safe-area insets (excluding hidden navigation/tab-bar
+/// chrome such as the Duo vertical side bar when `.toolbar(.hidden)` is active).
+private struct WindowSafeAreaReader: UIViewRepresentable {
+    @Binding var insets: UIEdgeInsets
+
+    func makeUIView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onChange = { next in insets = next }
+        return view
+    }
+
+    func updateUIView(_ uiView: ReaderView, context: Context) {
+        uiView.onChange = { next in insets = next }
+        uiView.reportIfNeeded()
+    }
+
+    final class ReaderView: UIView {
+        var onChange: ((UIEdgeInsets) -> Void)?
+        private var lastReported: UIEdgeInsets?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportIfNeeded()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            reportIfNeeded()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportIfNeeded()
+        }
+
+        func reportIfNeeded() {
+            guard let window else { return }
+            let raw = window.safeAreaInsets
+            guard raw != lastReported else { return }
+            lastReported = raw
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lastReported == raw else { return }
+                self.onChange?(raw)
+            }
+        }
     }
 }
 

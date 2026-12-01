@@ -6,9 +6,13 @@ import CoreGraphics
 struct PlaybackLayout: Equatable {
     let video: CGRect
     let companion: CGRect
+    /// Safe region inside `video` (in container coordinates) for interactive fullscreen controls.
+    let safeControls: CGRect
 
-    init(size: CGSize, fullscreen: Bool, divisions: [CGRect] = [], occlusions: [CGRect] = []) {
+    init(size: CGSize, fullscreen: Bool, safeArea: CGRect? = nil, divisions: [CGRect] = [], occlusions: [CGRect] = []) {
         let container = CGRect(origin: .zero, size: CGSize(width: max(0, size.width), height: max(0, size.height)))
+        let rawSafe = (safeArea ?? container).intersection(container)
+        let safeBounds = (rawSafe.isNull || rawSafe.isEmpty) ? container : rawSafe
         let fold = divisions.map({ $0.intersection(container) }).first(where: {
             guard !$0.isNull, !$0.isEmpty else { return false }
             if $0.height > $0.width {
@@ -31,6 +35,10 @@ struct PlaybackLayout: Equatable {
                 primary = CGRect(x: 0, y: 0, width: bounds.width, height: fold.minY)
                 secondary = CGRect(x: 0, y: fold.maxY, width: bounds.width, height: max(0, bounds.height - fold.maxY))
             }
+            if fullscreen {
+                let insetSecondary = secondary.intersection(safeBounds)
+                secondary = (insetSecondary.isNull || insetSecondary.isEmpty) ? .zero : insetSecondary
+            }
         } else if fullscreen {
             primary = bounds
             secondary = .zero
@@ -44,8 +52,37 @@ struct PlaybackLayout: Equatable {
             secondary = CGRect(x: bounds.minX, y: primary.maxY, width: bounds.width, height: max(0, bounds.height - videoHeight))
         }
 
-        video = Self.avoiding(occlusions, in: primary)
+        // Fullscreen video extends edge-to-edge across the display (still respecting active folds)
+        // instead of shrinking away from small edge camera cutouts into an asymmetric black bar.
+        video = fullscreen ? primary : Self.avoiding(occlusions, in: primary)
         companion = Self.avoiding(occlusions, in: secondary)
+        if fullscreen {
+            let insetControls = video.intersection(safeBounds)
+            let baseControls = (insetControls.isNull || insetControls.isEmpty) ? video : insetControls
+            safeControls = Self.avoidingEdgeControlOcclusions(occlusions, in: baseControls)
+        } else {
+            safeControls = video
+        }
+    }
+
+    /// Push top/bottom fullscreen control bars clear of a camera occlusion that sits directly
+    /// on the top or bottom edge, without shrinking the sides for a mid-edge camera cutout.
+    private static func avoidingEdgeControlOcclusions(_ obstacles: [CGRect], in region: CGRect) -> CGRect {
+        guard !region.isEmpty else { return region }
+        let bandLimit = min(88, region.height * 0.25)
+        return obstacles.reduce(region) { available, obstacle in
+            let overlap = available.intersection(obstacle)
+            guard !overlap.isNull, !overlap.isEmpty else { return available }
+            if overlap.minY <= available.minY + 1 && overlap.maxY - available.minY <= bandLimit {
+                return CGRect(x: available.minX, y: overlap.maxY,
+                              width: available.width, height: max(0, available.maxY - overlap.maxY))
+            }
+            if overlap.maxY >= available.maxY - 1 && available.maxY - overlap.minY <= bandLimit {
+                return CGRect(x: available.minX, y: available.minY,
+                              width: available.width, height: max(0, overlap.minY - available.minY))
+            }
+            return available
+        }
     }
 
     /// Cameras are small occlusions, not folds. Trim the least costly edge of
