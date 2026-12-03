@@ -10,10 +10,10 @@ final class MacRoomSession {
     private(set) var store: RoomStore
     let player = FLVLivePlayer()
     let pip = PiPController()
-    var pipActive = false { didSet { updateDanmakuDelivery() } }
+    var pipActive = false { didSet { updateVisibility() } }
     var isWorking = false
-    /// Minimized, covered or on another Space. Danmaku is not rendered while hidden.
-    var windowOccluded = false { didSet { updateDanmakuDelivery() } }
+    /// Minimized, covered or on another Space. Danmaku and video decode output pause while hidden so audio never stalls.
+    var windowOccluded = false { didSet { updateVisibility() } }
     @ObservationIgnored weak var window: NSWindow?
     private var opened = false
     /// A window can disappear and reappear without closing; the old store's danmaku is gone by then.
@@ -37,8 +37,8 @@ final class MacRoomSession {
         if wasClosed {
             selection = store.playbackSelection
             store = RoomStore(roomID: roomID)
-            updateDanmakuDelivery()
         }
+        updateVisibility()
         self.settings = settings
         self.library = library
         player.volume = settings.playerVolume
@@ -112,13 +112,15 @@ final class MacRoomSession {
         let selection = oldStore.playbackSelection
         Task { await oldStore.stop() }
         store = RoomStore(roomID: roomID)
-        updateDanmakuDelivery()
+        updateVisibility()
         loadRoom(autoplay: true, selection: selection)
     }
 
-    /// The floating window still shows danmaku, so only a hidden window without it stops delivery.
-    private func updateDanmakuDelivery() {
-        store.setDanmakuDeliveryEnabled(!windowOccluded || pipActive)
+    /// 悬浮小窗仍可见画面与弹幕；仅当主窗口被遮挡/最小化且未开小窗时暂停弹幕与视频渲染输出，避免阻塞音频。
+    private func updateVisibility() {
+        let hidden = windowOccluded && !pipActive
+        store.setDanmakuDeliveryEnabled(!hidden)
+        player.isVideoOutputSuspended = hidden
     }
 
     /// Resume using a fresh signed URL without discarding the user's choices.
@@ -231,6 +233,7 @@ final class MacRoomSession {
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil
+        player.isVideoOutputSuspended = false
         player.stop()
         let store = self.store
         Task { await store.stop() }

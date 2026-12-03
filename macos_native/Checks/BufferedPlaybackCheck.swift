@@ -373,5 +373,142 @@ struct BufferedPlaybackCheck {
         precondition(filteredSnap.count == 3 && filteredSnap.seconds == 1.0 && filteredSnap.lastTimestamp == 11_000,
                      "Non-audio AAC metadata tag polluted LiveTagBuffer: count=\(filteredSnap.count) seconds=\(filteredSnap.seconds)")
         print("PASS: non-audio AAC ID_FIL/ID_DSE metadata packets are filtered without dropping valid audio frames")
+
+        // LiveAudioTimeline: exact frame cadence under 1 ms container rounding, smooth convergence on slow clock
+        // (no overlap and no permanent drift lock), forward jump on gaps, and floor protection across append handoffs.
+        var timeline = LiveAudioTimeline()
+        timeline.sampleRate = 48_000
+        var prevEnd: CMTime?
+        for i in 0..<200 {
+            let ms = Int64((Double(i) * (1024.0 / 48.0)).rounded())
+            let step = timeline.next(containerPTS: CMTime(value: ms, timescale: 1000))
+            guard case .emit(let pts) = step else { fatalError("Normal 48kHz jitter triggered drift action at frame \(i): \(step)") }
+            if let prevEnd {
+                precondition(CMTimeCompare(pts, prevEnd) == 0, "Frame \(i) had gap or overlap relative to previous end")
+            }
+            prevEnd = CMTimeAdd(pts, timeline.frameDuration)
+        }
+        // Slow container clock (21 ms per 21.333 ms frame => +0.333 ms ahead per frame) must drop a single frame
+        // when drift exceeds tolerance, converge back inside tolerance, and never overlap previous output.
+        var slowClock = LiveAudioTimeline()
+        slowClock.sampleRate = 48_000
+        var droppedAhead = 0
+        var slowPrevEnd: CMTime?
+        for i in 0..<600 {
+            let container = CMTime(value: Int64(i * 21), timescale: 1000)
+            switch slowClock.next(containerPTS: container) {
+            case .emit(let pts):
+                if let slowPrevEnd {
+                    precondition(CMTimeCompare(pts, slowPrevEnd) >= 0, "Audio PTS moved backward into already queued audio")
+                }
+                let drift = CMTimeSubtract(pts, container).seconds
+                precondition(abs(drift) <= slowClock.driftTolerance + 0.001, "Audio drift locked outside tolerance: \(drift)")
+                slowPrevEnd = CMTimeAdd(pts, slowClock.frameDuration)
+            case .droppedAhead:
+                droppedAhead += 1
+            case .reanchoredForward:
+                fatalError("Slow container clock should drop ahead frames, not jump forward")
+            }
+        }
+        precondition(droppedAhead >= 5 && droppedAhead <= 15, "Unexpected ahead-drop count for slow clock: \(droppedAhead)")
+        // Missing audio packet gap (>80 ms) must re-anchor forward to container time.
+        let gapStep = slowClock.next(containerPTS: CMTime(value: 20_000, timescale: 1000))
+        if case .reanchoredForward(let pts, let gap) = gapStep {
+            precondition(pts.seconds >= 19.99 && gap > 1.0)
+        } else {
+            fatalError("Large audio gap did not re-anchor forward: \(gapStep)")
+        }
+        // Append handoff floor protection: slight negative-offset audio clamps to previous end without overlap;
+        // stale far-behind audio is dropped; flush reset clears floor.
+        var handoffAudio = LiveAudioTimeline()
+        handoffAudio.sampleRate = 48_000
+        let oldEnd = CMTime(seconds: 240.0, preferredTimescale: 48_000)
+        handoffAudio.preserveFloor(from: oldEnd)
+        if case .droppedAhead = handoffAudio.next(containerPTS: CMTime(seconds: 239.8, preferredTimescale: 1000)) {} else {
+            fatalError("Far-behind audio after append handoff was not dropped")
+        }
+        if case .emit(let clamped) = handoffAudio.next(containerPTS: CMTime(seconds: 239.96, preferredTimescale: 1000)) {
+            precondition(CMTimeCompare(clamped, oldEnd) == 0, "Slight negative-offset audio overlapped previous stream")
+        } else {
+            fatalError("Slight negative-offset audio after append handoff failed to clamp cleanly")
+        }
+        handoffAudio.reset(preservingFloor: false)
+        if case .emit(let resetPTS) = handoffAudio.next(containerPTS: CMTime(seconds: 10.0, preferredTimescale: 1000)) {
+            precondition(abs(resetPTS.seconds - 10.0) < 0.001)
+        } else {
+            fatalError("Reset without floor did not re-anchor freely")
+        }
+        print("PASS: LiveAudioTimeline keeps exact cadence, converges slow-clock drift without overlap/lock, and protects append handoffs")
+
+        // LiveAudioDrainDetector: drain target prefers audio end over leading video B-frame PTS,
+        // and detects persistent live-edge late audio without false positives during healthy playback.
+        let audioEnd = CMTime(seconds: 100.0, preferredTimescale: 48_000)
+        let videoEnd = CMTime(seconds: 100.12, preferredTimescale: 1000)
+        precondition(CMTimeCompare(LiveAudioDrainDetector.drainTarget(audioEnd: audioEnd, fallbackEnd: videoEnd), audioEnd) == 0)
+        precondition(CMTimeCompare(LiveAudioDrainDetector.drainTarget(audioEnd: nil, fallbackEnd: videoEnd), videoEnd) == 0)
+        var drain = LiveAudioDrainDetector()
+        let latePTS = CMTime(seconds: 99.95, preferredTimescale: 48_000)
+        let clockNow = CMTime(seconds: 100.0, preferredTimescale: 1000)
+        // Must not trigger inside resume grace or when buffer is still healthy.
+        for _ in 0..<10 {
+            precondition(!drain.recordAudioFrame(endPTS: latePTS, clock: clockNow, bufferedSeconds: 0.1, pendingAudioCount: 0, sinceClockResume: 0.5))
+        }
+        drain.reset()
+        for _ in 0..<10 {
+            precondition(!drain.recordAudioFrame(endPTS: latePTS, clock: clockNow, bufferedSeconds: 1.5, pendingAudioCount: 0, sinceClockResume: 5.0))
+        }
+        drain.reset()
+        var triggered = false
+        for i in 1...LiveAudioDrainDetector.lateStreakThreshold {
+            let hit = drain.recordAudioFrame(endPTS: latePTS, clock: clockNow, bufferedSeconds: 0.1, pendingAudioCount: 0, sinceClockResume: 5.0)
+            if i < LiveAudioDrainDetector.lateStreakThreshold { precondition(!hit) } else { triggered = hit }
+        }
+        precondition(triggered, "Persistent late audio at empty buffer edge did not trigger refill")
+        print("PASS: LiveAudioDrainDetector separates audio drain from video B-frame lead and catches live-edge audio starvation")
+
+        // Proactive splice handoff must wait until enough fresh post-cut media is buffered so overlap does not halve the reserve.
+        precondition(!LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+            lastVideo: 3_660_000, previousBase: 3_600_000,
+            replacementStart: 3_656_500, replacementEnd: 3_660_600,
+            oldBufferSeconds: 3.5, capacityLimited: false
+        ), "Proactive splice switched with only 0.6 s of post-cut reserve")
+        precondition(LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+            lastVideo: 3_660_000, previousBase: 3_600_000,
+            replacementStart: 3_656_500, replacementEnd: 3_662_600,
+            oldBufferSeconds: 3.5, capacityLimited: false
+        ), "Proactive splice refused replacement with sufficient post-cut reserve")
+        precondition(LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+            lastVideo: 3_660_000, previousBase: 3_600_000,
+            replacementStart: 3_656_500, replacementEnd: 3_660_600,
+            oldBufferSeconds: 3.5, capacityLimited: true
+        ), "Capacity-limited replacement deadlocked waiting for more post-cut media")
+        precondition(LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+            lastVideo: 3_660_000, previousBase: 3_600_000,
+            replacementStart: 0, replacementEnd: 4_000,
+            oldBufferSeconds: 3.5, capacityLimited: false
+        ), "Non-overlapping append replacement was held back by splice overlap check")
+        print("PASS: proactive splice handoff preserves post-overlap buffer depth")
+
+        // LiveRendererStallDetector: never misclassify healthy HWM->LWM hysteresis or future-buffered frames as a stall;
+        // trigger recovery only after the clock drains past queued media and the renderer still refuses frames for timeout.
+        var stall = LiveRendererStallDetector()
+        let futureEnd = CMTime(seconds: 349.5, preferredTimescale: 1000)
+        // Even 4 seconds of !isReady while holding future frames (345.0..349.0 vs 349.5) must NOT trigger recovery.
+        for step in 0..<20 {
+            let t = TimeInterval(step) * 0.2
+            let clk = CMTime(seconds: 345.0 + t, preferredTimescale: 1000)
+            precondition(!stall.evaluate(isReady: false, hasPending: true, clock: clk, lastQueuedEnd: futureEnd, now: 100 + t),
+                         "Healthy video hysteresis with buffered future frames was misclassified as stalled")
+        }
+        // Once clock reaches/passes futureEnd (remaining <= 0.15s), stall timer starts and fires at >= 1.5s.
+        let drainedClock = CMTime(seconds: 349.45, preferredTimescale: 1000)
+        precondition(!stall.evaluate(isReady: false, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 200.0))
+        precondition(!stall.evaluate(isReady: false, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 201.4))
+        precondition(stall.evaluate(isReady: false, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 201.55),
+                     "Truly stalled renderer after draining queued media did not trigger recovery")
+        // Becoming ready resets the stall timer.
+        precondition(!stall.evaluate(isReady: true, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 202.0))
+        precondition(!stall.evaluate(isReady: false, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 202.5))
+        print("PASS: LiveRendererStallDetector protects healthy HWM->LWM hysteresis and detects genuine post-drain stalls")
     }
 }

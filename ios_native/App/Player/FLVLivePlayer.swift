@@ -57,20 +57,44 @@ final class FLVLivePlayer {
     #if os(macOS)
     /// The display layer has exactly one geometry owner at a time.
     var isInFloatingWindow = false
+    /// 播放期间禁用 macOS App Nap，避免切后台听直播或长时间不操作时定时器与网络回调被系统合并节流。
+    @ObservationIgnored private let activityLock = NSLock()
+    @ObservationIgnored private var playbackActivity: (any NSObjectProtocol)?
     #endif
     let diagnosticID = UUID().uuidString
     private let audioSessionOwner = UUID()
     var videoSize: CGSize?
     @ObservationIgnored private let statsLock = NSLock()
     @ObservationIgnored private var _receivedBytes = 0
+    @ObservationIgnored private var _bufferedSeconds: Double = 0
+    @ObservationIgnored private var _bufferedBytes = 0
+    @ObservationIgnored private var _isRenewingStream = false
+    @ObservationIgnored private var _resyncCount = 0
+    @ObservationIgnored private var _videoRecoverCount = 0
+    @ObservationIgnored private var _audioDropCount = 0
+    @ObservationIgnored private var _audioDriftDropCount = 0
+    @ObservationIgnored private var _audioDriftJumpCount = 0
+    @ObservationIgnored private var _audioAutoFlushCount = 0
     var receivedBytes: Int {
         statsLock.lock()
         defer { statsLock.unlock() }
         return _receivedBytes
     }
-    @ObservationIgnored var bufferedSeconds: Double = 0
-    @ObservationIgnored var bufferedBytes = 0
-    @ObservationIgnored var isRenewingStream = false
+    var bufferedSeconds: Double {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _bufferedSeconds
+    }
+    var bufferedBytes: Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _bufferedBytes
+    }
+    var isRenewingStream: Bool {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _isRenewingStream
+    }
     @ObservationIgnored var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)?
     @ObservationIgnored var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)?
     /// 带宽跟不上码率、短时间内反复卡顿时调用，由房间层决定是否降清晰度。
@@ -163,31 +187,50 @@ final class FLVLivePlayer {
     /// Confined to one pull task. MainActor helpers only access it while that task
     /// is suspended awaiting them; teardown never touches an old decode context.
     private final class DecodeContext {
+        struct PendingVideo {
+            let avcc: Data
+            let format: CMVideoFormatDescription
+            let pts: CMTime
+            let dts: CMTime
+            let timestamp: UInt32
+            let isKeyframe: Bool
+            let displayable: Bool
+            var bytes: Int { avcc.count }
+        }
+
+        struct PendingAudio {
+            let frame: Data
+            let format: CMAudioFormatDescription
+            let timestamp: UInt32
+            let containerPTS: CMTime
+            let sampleRate: Double
+        }
+
         var videoFormat: CMVideoFormatDescription?
         var audioFormat: CMAudioFormatDescription?
-        /// AAC 实际采样率，用于计算每包时长（斗鱼有 48kHz 流，硬编码 44.1k 会导致音画漂移）
-        var audioSampleRate: Double = 44100
-        /// 音频时间轴以「首帧容器时间 + 已排队帧数 × 1024 采样」生成。
-        /// FLV 时间戳只有毫秒，而 AAC 帧长是 1024/采样率（48kHz 为 21.333ms，
-        /// 44.1kHz 为 23.220ms），对不齐。AVSampleBufferAudioRenderer 严格按 PTS 排程，
-        /// 每帧零点几毫秒的缝或重叠在真机上就是持续卡顿；模拟器音频栈会把这种缝补平。
-        var audioTimelineAnchor: CMTime?
-        var audioFramesQueued: Int64 = 0
-        /// 上一帧的容器时间戳，只用来识别突然的跳变（断流拼接），不拿来当 PTS
-        var lastAudioContainerPTS: CMTime?
-        /// 上一已入队音频样本的结束 PTS，防止漂移重锚时向后重叠导致爆音
-        var lastAudioEnd: CMTime?
+        /// 音频时间轴：严格按 `1024 / sampleRate` 首尾相接推进，超前丢帧收敛、落后前跳重锚。
+        var audioTimeline = LiveAudioTimeline()
+        /// 实时边缘音频迟到/排空检测器
+        var drainDetector = LiveAudioDrainDetector()
         /// 首个 tag 时间戳，用于把直播流时间轴重置到 0
         var timestampBase: UInt32?
         var didStartClock = false
         var didReceiveKeyframe = false
         var continuous = false
         var clockNeedsResume = false
+        var clockResumedAt: TimeInterval = 0
         var timeOffset: CMTime = .zero
         var lastQueuedEnd: CMTime = .zero
-        /// 最近送出的音视频 tag 原始时间戳，换流时用来对齐新连接
+        /// 已真正入队音频渲染器的结束时间，供排空与卡死判定优先采用，避免被视频 B 帧超前 PTS 掩盖
+        var lastAudioQueuedEnd: CMTime?
+        /// 已真正入队视频渲染器的最后可显示帧结束时间，供渲染器真实卡死判定使用（不误杀 HWM→LWM 健康迟滞）
+        var lastVideoQueuedEnd: CMTime?
+        /// 最近解析的音视频 tag 原始时间戳（用于同连接内时间轴回退检测）
         var lastVideoTimestamp: UInt32?
         var lastAudioTimestamp: UInt32?
+        /// 已真正送入各自渲染器的最后时间戳，换流拼接时以此对齐，避免受未入队 pending 缓冲干扰
+        var lastEnqueuedVideoTimestamp: UInt32?
+        var lastEnqueuedAudioTimestamp: UInt32?
         /// 续接同源新连接时，不超过该时间戳的视频只解码不显示（旧连接已经播过）
         var decodeOnlyThrough: UInt32?
         /// 同理，不超过该时间戳的音频直接丢弃
@@ -200,28 +243,97 @@ final class FLVLivePlayer {
         /// 时间轴重启后短时间内过滤残留的旧时间轴高时间戳交错音频包
         var preRebaseWatermark: UInt32?
         var postRebaseAudioCount = 0
+        /// 音视频解耦待投递队列：视频渲染器短暂满载或处理 splice 重叠帧时，不阻塞音频提前灌满
+        var pendingVideo: [PendingVideo] = []
+        var pendingVideoCursor = 0
+        var pendingVideoBytes = 0
+        var pendingAudio: [PendingAudio] = []
+        var pendingAudioCursor = 0
+        /// 渲染器真实卡死检测器（校验渲染器内仍有未来帧时不误判）
+        var videoStallDetector = LiveRendererStallDetector()
+        var audioStallDetector = LiveRendererStallDetector()
+        /// 漂移诊断限频时间戳
+        var lastDriftLogAt: TimeInterval = 0
 
-        func resetAudioTimeline() {
-            audioTimelineAnchor = nil
-            audioFramesQueued = 0
-            lastAudioContainerPTS = nil
-            lastAudioEnd = nil
+        var pendingVideoCount: Int { pendingVideo.count - pendingVideoCursor }
+        var pendingAudioCount: Int { pendingAudio.count - pendingAudioCursor }
+
+        func appendPendingVideo(_ item: PendingVideo) {
+            pendingVideo.append(item)
+            pendingVideoBytes += item.bytes
         }
 
-        /// 新连接与旧连接时间戳同源：沿用旧的时间映射和音频节拍，
+        func peekPendingVideo() -> PendingVideo? {
+            guard pendingVideoCursor < pendingVideo.count else { return nil }
+            return pendingVideo[pendingVideoCursor]
+        }
+
+        @discardableResult
+        func popPendingVideo() -> PendingVideo? {
+            guard pendingVideoCursor < pendingVideo.count else { return nil }
+            let item = pendingVideo[pendingVideoCursor]
+            pendingVideoCursor += 1
+            pendingVideoBytes -= item.bytes
+            if pendingVideoCursor >= 64 || pendingVideoCursor == pendingVideo.count {
+                pendingVideo.removeFirst(pendingVideoCursor)
+                pendingVideoCursor = 0
+            }
+            return item
+        }
+
+        func clearPendingVideo() {
+            pendingVideo.removeAll(keepingCapacity: true)
+            pendingVideoCursor = 0
+            pendingVideoBytes = 0
+        }
+
+        func appendPendingAudio(_ item: PendingAudio) {
+            pendingAudio.append(item)
+        }
+
+        func peekPendingAudio() -> PendingAudio? {
+            guard pendingAudioCursor < pendingAudio.count else { return nil }
+            return pendingAudio[pendingAudioCursor]
+        }
+
+        @discardableResult
+        func popPendingAudio() -> PendingAudio? {
+            guard pendingAudioCursor < pendingAudio.count else { return nil }
+            let item = pendingAudio[pendingAudioCursor]
+            pendingAudioCursor += 1
+            if pendingAudioCursor >= 64 || pendingAudioCursor == pendingAudio.count {
+                pendingAudio.removeFirst(pendingAudioCursor)
+                pendingAudioCursor = 0
+            }
+            return item
+        }
+
+        func clearPendingAudio() {
+            pendingAudio.removeAll(keepingCapacity: true)
+            pendingAudioCursor = 0
+        }
+
+        func resetAudioTimeline(preservingFloor: Bool = false) {
+            audioTimeline.reset(preservingFloor: preservingFloor)
+            drainDetector.reset()
+        }
+
+        /// 新连接与旧连接时间戳同源：沿用旧的时间映射和已入队音频节拍，
         /// 重叠部分只解码不显示，换流既不重复也不跳内容。
         func continueTimeline(from previous: DecodeContext, decodeOnlyThrough cut: UInt32) {
             timestampBase = previous.timestampBase
             timeOffset = previous.timeOffset
             lastQueuedEnd = previous.lastQueuedEnd
+            lastAudioQueuedEnd = previous.lastAudioQueuedEnd
+            lastVideoQueuedEnd = previous.lastVideoQueuedEnd
+            lastEnqueuedVideoTimestamp = previous.lastEnqueuedVideoTimestamp
+            lastEnqueuedAudioTimestamp = previous.lastEnqueuedAudioTimestamp
+            clockResumedAt = previous.clockResumedAt
             decodeOnlyThrough = cut
-            dropAudioThrough = previous.lastAudioTimestamp ?? cut
+            dropAudioThrough = previous.lastEnqueuedAudioTimestamp ?? previous.lastAudioTimestamp ?? cut
             audioFormat = previous.audioFormat
-            audioSampleRate = previous.audioSampleRate
-            audioTimelineAnchor = previous.audioTimelineAnchor
-            audioFramesQueued = previous.audioFramesQueued
-            lastAudioContainerPTS = previous.lastAudioContainerPTS
-            lastAudioEnd = previous.lastAudioEnd
+            audioTimeline = previous.audioTimeline
+            drainDetector = previous.drainDetector
         }
     }
 
@@ -231,9 +343,16 @@ final class FLVLivePlayer {
 
     private static let timescale: CMTimeScale = 1000
     /// Generated audio time may differ from the container by rounding, never by this much.
-    static let audioDriftTolerance: TimeInterval = 0.05
+    static let audioDriftTolerance: TimeInterval = LiveAudioTimeline.defaultDriftTolerance
     /// A DTS step further back than this on one connection is a new timeline, not jitter.
     static let timelineRestartMS: Int64 = 1000
+    /// 音视频解耦待投递队列上限：足以吸收音视频水位差，同时把多余缓冲留在 LiveTagBuffer 中，
+    /// 避免把压缩缓冲抽成 0s 或让视频与时钟拉开过大时间差。
+    private static let maxPendingVideoCount = 90
+    private static let maxPendingVideoBytes = 4 * 1024 * 1024
+    private static let maxSplicePendingVideoCount = 360
+    private static let maxSplicePendingVideoBytes = 10 * 1024 * 1024
+    private static let maxPendingAudioCount = 48
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -250,8 +369,9 @@ final class FLVLivePlayer {
             forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
             object: audioRenderer,
             queue: nil
-        ) { [weak self] _ in
-            self?.markAudioReset()
+        ) { [weak self] note in
+            let flushTime = (note.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?.timeValue
+            self?.handleAudioAutoFlushed(flushTime: flushTime)
         }
     }
 
@@ -261,6 +381,9 @@ final class FLVLivePlayer {
         if let audioFlushObserver { NotificationCenter.default.removeObserver(audioFlushObserver) }
         cancelActiveStream()
         streamTask?.cancel()
+        #if os(macOS)
+        endPlaybackActivity()
+        #endif
         #if os(iOS)
         let owner = audioSessionOwner
         Task { @MainActor in PlaybackAudioSession.shared.release(owner) }
@@ -312,6 +435,9 @@ final class FLVLivePlayer {
 
         state = .connecting
         LiveDiagnostics.record("player.connect", fields: ["player": diagnosticID, "host": target.host ?? "unknown"])
+        #if os(macOS)
+        beginPlaybackActivity()
+        #endif
         configureAudioSession()
         resetAttemptPresentation()
 
@@ -369,9 +495,25 @@ final class FLVLivePlayer {
         case .failed: statusText = "failed(\(videoRenderer.error?.localizedDescription ?? "?"))"
         @unknown default: statusText = "other"
         }
+        let audioStatusText: String
+        switch audioRenderer.status {
+        case .unknown: audioStatusText = "unknown"
+        case .rendering: audioStatusText = "rendering"
+        case .failed: audioStatusText = "failed(\(audioRenderer.error?.localizedDescription ?? "?"))"
+        @unknown default: audioStatusText = "other"
+        }
+        statsLock.lock()
+        let resync = _resyncCount
+        let vRec = _videoRecoverCount
+        let aDrop = _audioDropCount
+        let aDriftDrop = _audioDriftDropCount
+        let aDriftJump = _audioDriftJumpCount
+        let aFlush = _audioAutoFlushCount
+        statsLock.unlock()
         return "vRdy=\(video) aRdy=\(audio) "
             + "clock=\(String(format: "%.1f", clock)) rate=\(synchronizer.rate.description) "
-            + "vStatus=\(statusText) resync=\(resyncCount.description) "
+            + "vStatus=\(statusText) aStatus=\(audioStatusText) "
+            + "resync=\(resync) vRec=\(vRec) aDrop=\(aDrop) aDrift=\(aDriftDrop)/\(aDriftJump) aFlush=\(aFlush) "
             + "size=\(videoSize.map { "\(Int($0.width).description)x\(Int($0.height).description)" } ?? "-")"
     }
 
@@ -387,10 +529,37 @@ final class FLVLivePlayer {
         streamTask = nil
         resetRenderPipeline(removingImage: removingImage)
         resetAttemptPresentation()
-        bufferedSeconds = 0
-        bufferedBytes = 0
-        isRenewingStream = false
+        statsLock.lock()
+        _bufferedSeconds = 0
+        _bufferedBytes = 0
+        _isRenewingStream = false
+        statsLock.unlock()
+        #if os(macOS)
+        endPlaybackActivity()
+        #endif
     }
+
+    #if os(macOS)
+    private func beginPlaybackActivity() {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        guard playbackActivity == nil else { return }
+        playbackActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "SwiftPeek live playback"
+        )
+    }
+
+    private func endPlaybackActivity() {
+        activityLock.lock()
+        let token = playbackActivity
+        playbackActivity = nil
+        activityLock.unlock()
+        if let token {
+            ProcessInfo.processInfo.endActivity(token)
+        }
+    }
+    #endif
 
     private func adopt(stream: HTTPChunkStream) {
         streamLock.lock()
@@ -469,8 +638,25 @@ final class FLVLivePlayer {
         }
     }
 
+    private func handleAudioAutoFlushed(flushTime: CMTime?) {
+        statsLock.lock()
+        _audioAutoFlushCount += 1
+        statsLock.unlock()
+        let flushSeconds = flushTime.flatMap { $0.isNumeric ? String(format: "%.3f", $0.seconds) : nil } ?? "unknown"
+        LiveDiagnostics.record("player.audioAutoFlushed", fields: ["player": diagnosticID, "flushTime": flushSeconds])
+        markAudioReset()
+        // macOS 切换音频输出设备（蓝牙/耳机/外接屏）或休眠唤醒后，系统自动 flush 可能顺带停住时钟
+        Task { @MainActor [weak self] in
+            guard let self, self.state == .playing, self.synchronizer.rate == 0 else { return }
+            self.synchronizer.setRate(1.0, time: self.synchronizer.currentTime())
+        }
+    }
+
     /// 离开播放（用户停止、重连放弃）时把音频会话还回去，否则其他 App 会一直被压声。
     @MainActor private func deactivateAudioSession() {
+        #if os(macOS)
+        endPlaybackActivity()
+        #endif
         #if os(iOS)
         PlaybackAudioSession.shared.release(audioSessionOwner)
         #endif
@@ -621,7 +807,15 @@ final class FLVLivePlayer {
 
                 while let tag = try parser.nextTag() {
                     if !isCurrent(generation) { return .cancelled }
-                    try await handle(tag, context: context, generation: generation)
+                    try await ingest(tag, context: context, generation: generation)
+                    _ = try await drainPendingMedia(context: context, bufferedSeconds: 1.0, generation: generation, spliceProgress: nil)
+                    while isCurrent(generation) && !canAcceptMoreTags(context: context) {
+                        let needVideo = !isVideoOutputSuspended && (context.pendingVideoCount > 0 || !videoRenderer.isReadyForMoreMediaData)
+                        let needAudio = context.pendingAudioCount > 0 || !audioRenderer.isReadyForMoreMediaData
+                        guard needVideo || needAudio else { break }
+                        await waitForAnyRoom(video: needVideo, audio: needAudio, generation: generation, limit: 0.25)
+                        _ = try await drainPendingMedia(context: context, bufferedSeconds: 1.0, generation: generation, spliceProgress: nil)
+                    }
                 }
             }
             if unpublished > 0 {
@@ -725,6 +919,36 @@ final class FLVLivePlayer {
 
     // MARK: - Buffered background renewal
 
+    /// 线程安全共享当前播放进度，供后台换流准备任务估算同源重叠后剩余可播时长。
+    private final class LiveSpliceProgress: @unchecked Sendable {
+        struct Snapshot {
+            var lastVideo: UInt32?
+            var base: UInt32?
+            var bufferSeconds: Double = 0
+        }
+        private let lock = NSLock()
+        private var state = Snapshot()
+
+        func update(lastVideo: UInt32?, base: UInt32?) {
+            lock.lock()
+            state.lastVideo = lastVideo
+            state.base = base
+            lock.unlock()
+        }
+
+        func updateBuffer(seconds: Double) {
+            lock.lock()
+            state.bufferSeconds = seconds
+            lock.unlock()
+        }
+
+        func snapshot() -> Snapshot {
+            lock.lock()
+            defer { lock.unlock() }
+            return state
+        }
+    }
+
     private func runBufferedPlayback(request: URLRequest, generation: UInt64) async {
         let sources = BufferedSourceRegistry()
         await withTaskCancellationHandler {
@@ -738,6 +962,7 @@ final class FLVLivePlayer {
         sources.insert(source)
         var context = DecodeContext()
         context.continuous = true
+        let spliceProgress = LiveSpliceProgress()
         var initialized = false
         var policy = LiveHandoffPolicy(renewalAge: LiveHandoffPolicy.jitteredRenewalAge())
         var jitter = LiveJitterPolicy()
@@ -773,6 +998,7 @@ final class FLVLivePlayer {
             let now = ProcessInfo.processInfo.systemUptime
             var snapshot = await source.buffer.snapshot()
             guard isCurrent(generation) else { return }
+            spliceProgress.updateBuffer(seconds: snapshot.seconds)
             let path = NetworkPathMonitor.shared.snapshot()
             if path.generation != network.generation {
                 LiveDiagnostics.record("buffer.networkChanged", fields: ["player": diagnosticID, "satisfied": String(path.satisfied)])
@@ -822,19 +1048,28 @@ final class FLVLivePlayer {
                         nextContext.continuous = true
                         nextContext.didStartClock = context.didStartClock
                         nextContext.clockNeedsResume = context.clockNeedsResume
+                        nextContext.clockResumedAt = context.clockResumedAt
+                        // 换流以已真正送入各自渲染器的最后时间戳为准，避免被未入队的 pending 缓冲干扰
+                        let deliveredVideo = context.lastEnqueuedVideoTimestamp ?? context.lastVideoTimestamp
                         let mode: String
-                        if let cut = LiveHandoffTimeline.spliceCut(lastVideo: context.lastVideoTimestamp, previousBase: context.timestampBase,
+                        if let cut = LiveHandoffTimeline.spliceCut(lastVideo: deliveredVideo, previousBase: context.timestampBase,
                                                                    replacementStart: next.firstTimestamp, replacementEnd: next.lastTimestamp) {
                             nextContext.continueTimeline(from: context, decodeOnlyThrough: cut)
                             mode = "splice"
                         } else {
-                            nextContext.timeOffset = await handoffOffset(after: context.lastQueuedEnd, generation: generation)
-                            nextContext.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd, nextContext.timeOffset)
+                            let previousEnd = CMTimeMaximum(context.lastQueuedEnd, context.lastAudioQueuedEnd ?? .zero)
+                            nextContext.timeOffset = await handoffOffset(after: previousEnd, generation: generation)
+                            nextContext.lastQueuedEnd = CMTimeMaximum(previousEnd, nextContext.timeOffset)
+                            nextContext.lastAudioQueuedEnd = context.lastAudioQueuedEnd
+                            // 继承旧连接音频终点下限，避免新连接开头负偏移交错音频倒退重叠爆音
+                            nextContext.audioTimeline.preserveFloor(from: context.lastAudioQueuedEnd ?? context.audioTimeline.lastEnd)
                             mode = "append"
                         }
-                        let lead = next.firstTimestamp.flatMap { first in context.lastVideoTimestamp.map { Int64(first) - Int64($0) } }
+                        let lead = next.firstTimestamp.flatMap { first in deliveredVideo.map { Int64(first) - Int64($0) } }
                         context = nextContext
                         source = replacement.source
+                        spliceProgress.update(lastVideo: context.lastEnqueuedVideoTimestamp, base: context.timestampBase)
+                        spliceProgress.updateBuffer(seconds: next.seconds)
                         initialized = true
                         terminalObserved = false
                         terminalFailure = nil
@@ -882,7 +1117,9 @@ final class FLVLivePlayer {
             let deliveryStalled = LiveJitterPolicy.deliveryStalled(sinceDelivery: now - lastDelivery,
                                                                    holding: !initialized || refill != nil, buffered: snapshot.count)
             let stalled = silent || brokenSource || deliveryStalled
-            let healthy = refill == nil && snapshot.seconds >= LiveJitterPolicy.healthyRenewalSeconds
+            let pendingAudioSeconds = Double(context.pendingAudioCount) * (1024.0 / max(1, context.audioTimeline.sampleRate))
+            let effectiveBufferedSeconds = snapshot.seconds + pendingAudioSeconds
+            let healthy = refill == nil && effectiveBufferedSeconds >= LiveJitterPolicy.healthyRenewalSeconds
             if preparation == nil, terminalFailure == nil, network.satisfied,
                policy.begin(now: now, sourceAge: now - source.startedAt, ended: snapshot.ended,
                             stalled: stalled || networkRenewal, healthy: healthy) {
@@ -892,7 +1129,7 @@ final class FLVLivePlayer {
                 let rotate = policy.attempts > 1 || (recovering && !expired && !networkRenewal)
                 // A dead source has no reserve worth protecting. A healthy one is replaced
                 // only by a source holding at least as much as it does now.
-                let minimumSeconds = recovering ? 0.5 : min(LiveTagBuffer.targetSeconds, max(1, snapshot.seconds))
+                let minimumSeconds = recovering ? 0.5 : min(LiveTagBuffer.targetSeconds, max(1, effectiveBufferedSeconds))
                 let reason = networkRenewal ? "network" : snapshot.ended ? "ended" : silent ? "silent"
                     : brokenSource ? "decode" : stalled ? "stalled" : "renewal"
                 preparationRecovers = recovering || networkRenewal
@@ -927,17 +1164,32 @@ final class FLVLivePlayer {
                         while self.isCurrent(generation) {
                             let ready = await fresh.buffer.snapshot()
                             if ready.ended { throw ready.error ?? LivePlayerError.network("备用直播连接提前结束") }
+                            let waited = ProcessInfo.processInfo.systemUptime - fresh.startedAt
                             if ready.ready || ready.seconds >= minimumSeconds {
-                                try Task.checkCancellation()
-                                guard NetworkPathMonitor.shared.snapshot().generation == expectedNetwork else {
-                                    await mailbox.put(.failed("网络已切换"), token: expectedToken)
+                                // 主动健康换流若命中同源重叠（splice），多攒足 cut 之后的新缓冲再切，
+                                // 避免 3~4 秒重叠消费后可用缓冲瞬间跌到 0.5 秒贴近实时边缘。
+                                let progress = spliceProgress.snapshot()
+                                let overlapReady = recovering || waited >= 8
+                                    || LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+                                        lastVideo: progress.lastVideo,
+                                        previousBase: progress.base,
+                                        replacementStart: ready.firstTimestamp,
+                                        replacementEnd: ready.lastTimestamp,
+                                        oldBufferSeconds: progress.bufferSeconds,
+                                        capacityLimited: ready.capacityLimited
+                                    )
+                                if overlapReady {
+                                    try Task.checkCancellation()
+                                    guard NetworkPathMonitor.shared.snapshot().generation == expectedNetwork else {
+                                        await mailbox.put(.failed("网络已切换"), token: expectedToken)
+                                        return
+                                    }
+                                    await mailbox.put(.ready(ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)), token: expectedToken)
+                                    published = true
                                     return
                                 }
-                                await mailbox.put(.ready(ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)), token: expectedToken)
-                                published = true
-                                return
                             }
-                            if ProcessInfo.processInfo.systemUptime - fresh.startedAt > LiveHandoffPolicy.preparationTimeout {
+                            if waited > LiveHandoffPolicy.preparationTimeout {
                                 throw URLError(.timedOut)
                             }
                             // Readiness is measured in seconds of media; a coarse check costs nothing.
@@ -968,27 +1220,129 @@ final class FLVLivePlayer {
                 LiveDiagnostics.record("buffer.refilled", fields: ["player": diagnosticID,
                     "bufferSeconds": String(snapshot.seconds), "target": String(hold.target), "waited": String(now - hold.since)])
             }
-            if initialized, refill == nil, snapshot.count > 0 {
-                let batch = await source.buffer.popBatch(maxCount: 8)
-                snapshot = batch.snapshot
-                guard isCurrent(generation) else { return }
-                if !batch.tags.isEmpty {
-                    for tag in batch.tags {
-                        guard isCurrent(generation) else { return }
-                        do {
-                            unpublished += tag.payload.count
-                            if unpublished >= 64 * 1024 {
-                                _ = recordReceived(unpublished, generation: generation)
-                                unpublished = 0
+            if initialized, refill == nil {
+                // 先尽力排空已有待送音视频：音频与视频完全解耦，视频满载绝不阻断音频灌入
+                var drainOutcome = DrainOutcome()
+                do {
+                    drainOutcome = try await drainPendingMedia(
+                        context: context,
+                        bufferedSeconds: effectiveBufferedSeconds,
+                        generation: generation,
+                        spliceProgress: spliceProgress
+                    )
+                } catch {
+                    guard isCurrent(generation) else { return }
+                    switch classify(error) {
+                    case .cancelled:
+                        return
+                    case .giveUp(let reason):
+                        await failBuffered(reason, generation: generation)
+                        return
+                    case .retrySameURL(let reason), .needFreshURL(let reason):
+                        consecutiveTagErrors += 1
+                        lastError = reason
+                        if consecutiveTagErrors == Self.brokenSourceTagErrors {
+                            brokenSource = true
+                            LiveDiagnostics.record("buffer.decodeFailed", fields: ["player": diagnosticID, "error": reason])
+                        }
+                    }
+                }
+                if drainOutcome.delivered {
+                    lastDelivery = ProcessInfo.processInfo.systemUptime
+                    consecutiveTagErrors = 0
+                }
+                if drainOutcome.audioLateUnderrun, context.didStartClock {
+                    let drainTarget = LiveAudioDrainDetector.drainTarget(
+                        audioEnd: context.lastAudioQueuedEnd,
+                        fallbackEnd: context.lastQueuedEnd
+                    )
+                    if await pauseForRefill(at: drainTarget, generation: generation) {
+                        context.clockNeedsResume = true
+                        refill = (jitter.stalled(at: now), now)
+                        let bandwidthLimited = !snapshot.ended && !silent && network.satisfied
+                        LiveDiagnostics.record("buffer.audioLateUnderrun", fields: [
+                            "player": diagnosticID,
+                            "refillTarget": String(refill?.target ?? 0),
+                            "bandwidthLimited": String(bandwidthLimited),
+                        ])
+                        if bandwidthLimited, jitter.recordUnderrun(at: now) {
+                            await reportSustainedUnderrun(generation: generation)
+                        }
+                        continue
+                    }
+                }
+                if snapshot.count > 0, canAcceptMoreTags(context: context) {
+                    let batch = await source.buffer.popBatch(maxCount: 16)
+                    snapshot = batch.snapshot
+                    spliceProgress.updateBuffer(seconds: snapshot.seconds)
+                    guard isCurrent(generation) else { return }
+                    if !batch.tags.isEmpty {
+                        for tag in batch.tags {
+                            guard isCurrent(generation) else { return }
+                            do {
+                                unpublished += tag.payload.count
+                                if unpublished >= 64 * 1024 {
+                                    _ = recordReceived(unpublished, generation: generation)
+                                    unpublished = 0
+                                }
+                                try await ingest(tag, context: context, generation: generation)
+                                consecutiveTagErrors = 0
+                            } catch {
+                                guard isCurrent(generation) else { return }
+                                // One malformed tag must not discard seconds of good buffered media.
+                                // Only an unsupported stream is final; anything else drops the tag, and
+                                // a source that keeps failing is replaced like a dead connection.
+                                switch classify(error) {
+                                case .cancelled:
+                                    return
+                                case .giveUp(let reason):
+                                    await failBuffered(reason, generation: generation)
+                                    return
+                                case .retrySameURL(let reason), .needFreshURL(let reason):
+                                    if tag.type == .video { context.needsSyncSample = true }
+                                    consecutiveTagErrors += 1
+                                    lastError = reason
+                                    if consecutiveTagErrors == Self.brokenSourceTagErrors {
+                                        brokenSource = true
+                                        LiveDiagnostics.record("buffer.decodeFailed", fields: ["player": diagnosticID, "error": reason])
+                                    }
+                                }
                             }
-                            try await handle(tag, context: context, generation: generation)
-                            lastDelivery = ProcessInfo.processInfo.systemUptime
-                            consecutiveTagErrors = 0
+                        }
+                        do {
+                            let postBufferedSeconds = snapshot.seconds
+                                + Double(context.pendingAudioCount) * (1024.0 / max(1, context.audioTimeline.sampleRate))
+                            let postDrain = try await drainPendingMedia(
+                                context: context,
+                                bufferedSeconds: postBufferedSeconds,
+                                generation: generation,
+                                spliceProgress: spliceProgress
+                            )
+                            if postDrain.delivered {
+                                lastDelivery = ProcessInfo.processInfo.systemUptime
+                            }
+                            if postDrain.audioLateUnderrun, context.didStartClock {
+                                let drainTarget = LiveAudioDrainDetector.drainTarget(
+                                    audioEnd: context.lastAudioQueuedEnd,
+                                    fallbackEnd: context.lastQueuedEnd
+                                )
+                                if await pauseForRefill(at: drainTarget, generation: generation) {
+                                    context.clockNeedsResume = true
+                                    refill = (jitter.stalled(at: now), now)
+                                    let bandwidthLimited = !snapshot.ended && !silent && network.satisfied
+                                    LiveDiagnostics.record("buffer.audioLateUnderrun", fields: [
+                                        "player": diagnosticID,
+                                        "refillTarget": String(refill?.target ?? 0),
+                                        "bandwidthLimited": String(bandwidthLimited),
+                                    ])
+                                    if bandwidthLimited, jitter.recordUnderrun(at: now) {
+                                        await reportSustainedUnderrun(generation: generation)
+                                    }
+                                    continue
+                                }
+                            }
                         } catch {
                             guard isCurrent(generation) else { return }
-                            // One malformed tag must not discard seconds of good buffered media.
-                            // Only an unsupported stream is final; anything else drops the tag, and
-                            // a source that keeps failing is replaced like a dead connection.
                             switch classify(error) {
                             case .cancelled:
                                 return
@@ -996,7 +1350,6 @@ final class FLVLivePlayer {
                                 await failBuffered(reason, generation: generation)
                                 return
                             case .retrySameURL(let reason), .needFreshURL(let reason):
-                                if tag.type == .video { context.needsSyncSample = true }
                                 consecutiveTagErrors += 1
                                 lastError = reason
                                 if consecutiveTagErrors == Self.brokenSourceTagErrors {
@@ -1005,24 +1358,45 @@ final class FLVLivePlayer {
                                 }
                             }
                         }
+                        if now - lastReport >= 1 {
+                            lastReport = now
+                            reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
+                        }
+                        continue
                     }
+                }
+                let haveBufferedToFeed = snapshot.count > 0
+                let needVideo = !isVideoOutputSuspended
+                    && (context.pendingVideoCount > 0 || (haveBufferedToFeed && !videoRenderer.isReadyForMoreMediaData))
+                let needAudio = context.pendingAudioCount > 0
+                    || (haveBufferedToFeed && !audioRenderer.isReadyForMoreMediaData)
+                if needVideo || needAudio {
+                    // 压缩缓冲还有数据时只需等任一渲染器腾空；若已到实时边缘且未满载，用较短超时以便新到达音频及时送入
+                    let limit: TimeInterval = (snapshot.count == 0 && canAcceptMoreTags(context: context)) ? 0.04 : 0.25
+                    await waitForAnyRoom(video: needVideo, audio: needAudio, generation: generation, limit: limit)
                     if now - lastReport >= 1 {
                         lastReport = now
-                        await reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
+                        reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
                     }
                     continue
                 }
             }
-            if context.didStartClock, refill == nil,
-               await pauseWhenDrained(end: context.lastQueuedEnd, generation: generation) {
-                context.clockNeedsResume = true
-                refill = (jitter.stalled(at: now), now)
-                // Bytes still arriving on a live socket: the network is slower than the stream.
-                let bandwidthLimited = !snapshot.ended && !silent && network.satisfied
-                LiveDiagnostics.record("buffer.underrun", fields: ["player": diagnosticID,
-                    "refillTarget": String(refill?.target ?? 0), "bandwidthLimited": String(bandwidthLimited)])
-                if bandwidthLimited, jitter.recordUnderrun(at: now) {
-                    await reportSustainedUnderrun(generation: generation)
+            if context.didStartClock, refill == nil, context.pendingAudioCount == 0 {
+                let drainTarget = LiveAudioDrainDetector.drainTarget(
+                    audioEnd: context.lastAudioQueuedEnd,
+                    fallbackEnd: context.lastQueuedEnd
+                )
+                if synchronizer.currentTime() >= drainTarget,
+                   await pauseWhenDrained(end: drainTarget, generation: generation) {
+                    context.clockNeedsResume = true
+                    refill = (jitter.stalled(at: now), now)
+                    // Bytes still arriving on a live socket: the network is slower than the stream.
+                    let bandwidthLimited = !snapshot.ended && !silent && network.satisfied
+                    LiveDiagnostics.record("buffer.underrun", fields: ["player": diagnosticID,
+                        "refillTarget": String(refill?.target ?? 0), "bandwidthLimited": String(bandwidthLimited)])
+                    if bandwidthLimited, jitter.recordUnderrun(at: now) {
+                        await reportSustainedUnderrun(generation: generation)
+                    }
                 }
             }
             if let reason = terminalFailure, snapshot.count == 0,
@@ -1055,7 +1429,7 @@ final class FLVLivePlayer {
             guard !Task.isCancelled else { return }
             if now - lastReport >= 1 {
                 lastReport = now
-                await reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
+                reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
             }
         }
     }
@@ -1072,7 +1446,9 @@ final class FLVLivePlayer {
     private func commitBufferedReplacement(_ selection: PreparedPlaybackStream, generation: UInt64) {
         guard isCurrent(generation) else { return }
         onCommitStream?(selection)
-        isRenewingStream = false
+        statsLock.lock()
+        _isRenewingStream = false
+        statsLock.unlock()
     }
 
     @MainActor
@@ -1086,6 +1462,15 @@ final class FLVLivePlayer {
     private func pauseWhenDrained(end: CMTime, generation: UInt64) -> Bool {
         guard isCurrent(generation), synchronizer.currentTime() >= end else { return false }
         synchronizer.setRate(0, time: end)
+        return true
+    }
+
+    /// 音频持续落到播放时钟之后且压缩缓冲已见底时，把时钟停回已入队音频终点等待补缓冲。
+    @MainActor
+    private func pauseForRefill(at end: CMTime, generation: UInt64) -> Bool {
+        guard isCurrent(generation) else { return false }
+        let target = (end.isValid && end.isNumeric && CMTimeCompare(end, .zero) > 0) ? end : synchronizer.currentTime()
+        synchronizer.setRate(0, time: target)
         return true
     }
 
@@ -1107,18 +1492,44 @@ final class FLVLivePlayer {
         deactivateAudioSession()
     }
 
-    @MainActor
+    /// 锁保护记录缓冲水位，不切主线程，避免 macOS 菜单/窗口拖动时主线程阻塞实时音频投递。
     private func reportBuffer(_ snapshot: LiveTagBuffer.Snapshot, renewing: Bool, generation: UInt64) {
         guard isCurrent(generation) else { return }
-        bufferedSeconds = snapshot.seconds
-        bufferedBytes = snapshot.bytes
-        isRenewingStream = renewing
+        statsLock.lock()
+        _bufferedSeconds = snapshot.seconds
+        _bufferedBytes = snapshot.bytes
+        _isRenewingStream = renewing
+        statsLock.unlock()
     }
 
 
-    // MARK: - tag 分派
+    // MARK: - tag 分派与双轨解耦投递
 
-    private func handle(_ tag: FLVTag, context: DecodeContext, generation: UInt64) async throws {
+    private struct DrainOutcome {
+        var delivered = false
+        var audioLateUnderrun = false
+    }
+
+    private func canAcceptMoreTags(context: DecodeContext) -> Bool {
+        let splicing = context.decodeOnlyThrough != nil
+        let videoCap = splicing ? Self.maxSplicePendingVideoCount : Self.maxPendingVideoCount
+        let videoByteCap = splicing ? Self.maxSplicePendingVideoBytes : Self.maxPendingVideoBytes
+        let videoRoom = isVideoOutputSuspended || (context.pendingVideoCount < videoCap && context.pendingVideoBytes < videoByteCap)
+        let audioRoom = context.pendingAudioCount < Self.maxPendingAudioCount
+        guard videoRoom && audioRoom else { return false }
+        // 稳态播放（非换流重叠消化）时，仅当至少一条渲染管线仍可接收数据时才继续从 LiveTagBuffer 抽包，
+        // 把其余缓冲留在 LiveTagBuffer 中，避免将其抽成 0s 或把音视频时间差拉大到数秒。
+        if !splicing, context.didStartClock, !context.clockNeedsResume {
+            let videoReady = isVideoOutputSuspended || videoRenderer.isReadyForMoreMediaData
+            let audioReady = audioRenderer.isReadyForMoreMediaData
+            if !videoReady && !audioReady {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func ingest(_ tag: FLVTag, context: DecodeContext, generation: UInt64) async throws {
         switch tag.type {
         case .video:
             try await handleVideo(tag, context: context, generation: generation)
@@ -1186,16 +1597,16 @@ final class FLVLivePlayer {
             }
             let dts = relativeTime(tag.timestamp, context: context)
             let pts = relativeTime(tag.timestamp, offsetMS: video.compositionTimeOffset, context: context)
-            let sample = try makeSampleBuffer(
-                data: avcc,
+            context.lastVideoTimestamp = tag.timestamp
+            context.appendPendingVideo(DecodeContext.PendingVideo(
+                avcc: avcc,
                 format: format,
                 pts: pts,
                 dts: dts,
+                timestamp: tag.timestamp,
                 isKeyframe: video.isKeyframe,
-                decodeOnly: decodeOnly
-            )
-            context.lastVideoTimestamp = tag.timestamp
-            await enqueueVideo(sample, isKeyframe: video.isKeyframe, displayable: !decodeOnly, context: context, generation: generation)
+                displayable: !decodeOnly
+            ))
 
         case .end:
             break
@@ -1204,13 +1615,18 @@ final class FLVLivePlayer {
 
     /// 在新时间轴的关键帧上重建映射：接在已排队媒体之后，时钟不归零、画面不黑屏。
     private func rebaseTimeline(at timestamp: UInt32, context: DecodeContext, generation: UInt64) async {
+        let previousAudioEnd = context.lastAudioQueuedEnd ?? context.audioTimeline.lastEnd
+        context.clearPendingVideo()
+        context.clearPendingAudio()
         context.preRebaseWatermark = context.lastAudioTimestamp ?? context.lastVideoTimestamp
         context.postRebaseAudioCount = 0
-        context.timeOffset = await handoffOffset(after: context.lastQueuedEnd, generation: generation)
+        let anchorEnd = CMTimeMaximum(context.lastQueuedEnd, previousAudioEnd ?? .zero)
+        context.timeOffset = await handoffOffset(after: anchorEnd, generation: generation)
         context.timestampBase = timestamp
         context.decodeOnlyThrough = nil
         context.dropAudioThrough = nil
-        context.resetAudioTimeline()
+        context.audioTimeline.preserveFloor(from: previousAudioEnd)
+        context.drainDetector.reset()
         context.lastVideoTimestamp = nil
         context.lastAudioTimestamp = nil
         context.awaitingRebase = false
@@ -1222,9 +1638,9 @@ final class FLVLivePlayer {
         switch audio.packet {
         case .sequenceHeader(let config):
             guard let parsed = AACConfig(config: config) else { return }
-            if context.audioFormat == nil || context.audioSampleRate != parsed.sampleRate {
-                context.audioSampleRate = parsed.sampleRate
-                context.resetAudioTimeline()
+            if context.audioFormat == nil || context.audioTimeline.sampleRate != parsed.sampleRate {
+                context.audioTimeline.sampleRate = parsed.sampleRate
+                context.resetAudioTimeline(preservingFloor: context.audioTimeline.lastEnd != nil)
                 await preferHardwareSampleRate(parsed.sampleRate, generation: generation)
             }
             context.audioFormat = try parsed.makeFormatDescription()
@@ -1255,40 +1671,322 @@ final class FLVLivePlayer {
                 context.awaitingRebase = true
             }
             if context.awaitingRebase { context.lastAudioTimestamp = tag.timestamp; return }
-            if consumeAudioReset() { context.resetAudioTimeline() }
             context.lastAudioTimestamp = tag.timestamp
-            let pts = audioPresentationTime(containerTimestamp: tag.timestamp, context: context)
-            let sample = try makeAudioSampleBuffer(data: frame, format: format, pts: pts, sampleRate: context.audioSampleRate)
-            await enqueueAudio(sample, context: context, generation: generation)
+            let containerPTS = relativeTime(tag.timestamp, context: context)
+            context.appendPendingAudio(DecodeContext.PendingAudio(
+                frame: frame,
+                format: format,
+                timestamp: tag.timestamp,
+                containerPTS: containerPTS,
+                sampleRate: context.audioTimeline.sampleRate
+            ))
         }
     }
 
-    /// 生成与帧长严格首尾相接的音频 PTS。
-    ///
-    /// 容器时间戳只在两处参与：第一帧用它和视频对齐，之后若生成的时间与容器时间
-    /// 偏离超过 `audioDriftTolerance` 才重新锚定。正常的 ±1ms 取整误差留在容器时间上，
-    /// 不写进渲染器；而几十毫秒的空档（推流丢包、续接时的小缺口）不再被节拍吸收，
-    /// 否则声音会一直比画面早这么多。
-    private func audioPresentationTime(containerTimestamp: UInt32, context: DecodeContext) -> CMTime {
-        let container = relativeTime(containerTimestamp, context: context)
-        context.lastAudioContainerPTS = container
+    /// 音频优先非阻塞排空：先尽量填满音频硬件缓冲，再排空视频队列。
+    /// 音频和视频彼此不等待对方，彻底消除视频队头阻塞导致的音频欠载卡顿。
+    private func drainPendingMedia(
+        context: DecodeContext,
+        bufferedSeconds: Double,
+        generation: UInt64,
+        spliceProgress: LiveSpliceProgress?
+    ) async throws -> DrainOutcome {
+        var outcome = DrainOutcome()
+        let audioOutcome = try await drainPendingAudio(
+            context: context,
+            bufferedSeconds: bufferedSeconds,
+            generation: generation
+        )
+        outcome.delivered = outcome.delivered || audioOutcome.delivered
+        outcome.audioLateUnderrun = audioOutcome.audioLateUnderrun
+        guard isCurrent(generation) else { return outcome }
+        let videoDelivered = try await drainPendingVideo(
+            context: context,
+            generation: generation,
+            spliceProgress: spliceProgress
+        )
+        outcome.delivered = outcome.delivered || videoDelivered
+        return outcome
+    }
 
-        let scale = CMTimeScale(context.audioSampleRate)
-        let frameDuration = CMTime(value: 1024, timescale: scale)
-        if let anchor = context.audioTimelineAnchor {
-            let pts = CMTimeAdd(anchor, CMTime(value: context.audioFramesQueued * 1024, timescale: scale))
-            if abs(CMTimeSubtract(pts, container).seconds) <= Self.audioDriftTolerance {
-                context.audioFramesQueued += 1
-                context.lastAudioEnd = CMTimeAdd(pts, frameDuration)
-                return pts
+    private func drainPendingAudio(
+        context: DecodeContext,
+        bufferedSeconds: Double,
+        generation: UInt64
+    ) async throws -> DrainOutcome {
+        var outcome = DrainOutcome()
+        guard isCurrent(generation) else { return outcome }
+        if consumeAudioReset() {
+            context.clearPendingAudio()
+            context.lastAudioQueuedEnd = nil
+            context.resetAudioTimeline(preservingFloor: false)
+            context.audioStallDetector.reset()
+            context.consecutiveAudioDrops = 0
+        }
+        let failedReason: String? = generationGate.withCurrent(generation) { () -> String? in
+            guard audioRenderer.status == .failed else { return nil }
+            let message = audioRenderer.error?.localizedDescription ?? "unknown"
+            audioRenderer.flush()
+            return message
+        } ?? nil
+        if let failedReason {
+            context.clearPendingAudio()
+            context.lastAudioQueuedEnd = nil
+            context.resetAudioTimeline(preservingFloor: false)
+            context.audioStallDetector.reset()
+            context.consecutiveAudioDrops = 0
+            LiveDiagnostics.record("player.audioRendererFailed", fields: ["player": diagnosticID, "error": failedReason])
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        while isCurrent(generation), let item = context.peekPendingAudio() {
+            if !audioRenderer.isReadyForMoreMediaData {
+                if synchronizer.rate == 0 {
+                    if context.didStartClock {
+                        await continueBufferedClock(context: context, generation: generation)
+                        context.clockNeedsResume = false
+                    } else {
+                        await startClockIfNeeded(context: context, generation: generation)
+                    }
+                    guard isCurrent(generation), audioRenderer.isReadyForMoreMediaData else { break }
+                } else {
+                    break
+                }
+            }
+            _ = context.popPendingAudio()
+            let pts: CMTime
+            switch context.audioTimeline.next(containerPTS: item.containerPTS) {
+            case .emit(let emitted):
+                pts = emitted
+            case .reanchoredForward(let emitted, let gap):
+                pts = emitted
+                let (drops, jumps) = statsLock.withLock { () -> (Int, Int) in
+                    _audioDriftJumpCount += 1
+                    return (_audioDriftDropCount, _audioDriftJumpCount)
+                }
+                if now - context.lastDriftLogAt >= 10 {
+                    context.lastDriftLogAt = now
+                    LiveDiagnostics.record("player.audioDrift", fields: [
+                        "player": diagnosticID, "kind": "forwardJump",
+                        "gapMS": String(Int(gap * 1000)), "drops": String(drops), "jumps": String(jumps),
+                    ])
+                }
+            case .droppedAhead(let ahead):
+                let (drops, jumps) = statsLock.withLock { () -> (Int, Int) in
+                    _audioDriftDropCount += 1
+                    return (_audioDriftDropCount, _audioDriftJumpCount)
+                }
+                if now - context.lastDriftLogAt >= 10 {
+                    context.lastDriftLogAt = now
+                    LiveDiagnostics.record("player.audioDrift", fields: [
+                        "player": diagnosticID, "kind": "dropAhead",
+                        "aheadMS": String(Int(ahead * 1000)), "drops": String(drops), "jumps": String(jumps),
+                    ])
+                }
+                continue
+            }
+
+            let sample = try makeAudioSampleBuffer(
+                data: item.frame,
+                format: item.format,
+                pts: pts,
+                sampleRate: item.sampleRate
+            )
+            let enqueued = generationGate.withCurrent(generation) { () -> Bool in
+                guard !Task.isCancelled, audioRenderer.isReadyForMoreMediaData else { return false }
+                audioRenderer.enqueue(sample)
+                return true
+            } ?? false
+            guard enqueued else {
+                statsLock.withLock { _audioDropCount += 1 }
+                context.consecutiveAudioDrops += 1
+                if context.consecutiveAudioDrops >= 2 {
+                    generationGate.withCurrent(generation) { audioRenderer.flush() }
+                    context.clearPendingAudio()
+                    context.lastAudioQueuedEnd = nil
+                    context.resetAudioTimeline(preservingFloor: false)
+                    context.consecutiveAudioDrops = 0
+                    context.audioStallDetector.reset()
+                    LiveDiagnostics.record("player.audioDropped", fields: ["player": diagnosticID, "action": "flush"])
+                }
+                break
+            }
+
+            outcome.delivered = true
+            context.consecutiveAudioDrops = 0
+            context.audioStallDetector.reset()
+            let end = CMTimeAdd(pts, CMSampleBufferGetDuration(sample))
+            context.lastEnqueuedAudioTimestamp = item.timestamp
+            context.lastAudioQueuedEnd = end
+            context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd, end)
+
+            if context.continuous && context.clockNeedsResume && context.didStartClock
+                && (isVideoOutputSuspended || context.pendingVideoCount == 0) {
+                await continueBufferedClock(context: context, generation: generation)
+                context.clockNeedsResume = false
+            }
+
+            if context.continuous && context.didStartClock && !context.clockNeedsResume && synchronizer.rate > 0 {
+                let lateUnderrun = context.drainDetector.recordAudioFrame(
+                    endPTS: end,
+                    clock: synchronizer.currentTime(),
+                    bufferedSeconds: bufferedSeconds,
+                    pendingAudioCount: context.pendingAudioCount,
+                    sinceClockResume: now - context.clockResumedAt
+                )
+                if lateUnderrun {
+                    outcome.audioLateUnderrun = true
+                    break
+                }
             }
         }
-        // 重锚时不得向后跳入上一已排队音频帧的时间范围，否则会重叠产生爆音
-        let anchored = context.lastAudioEnd.map { CMTimeMaximum(container, $0) } ?? container
-        context.audioTimelineAnchor = anchored
-        context.audioFramesQueued = 1
-        context.lastAudioEnd = CMTimeAdd(anchored, frameDuration)
-        return anchored
+
+        if context.audioStallDetector.evaluate(
+            isReady: audioRenderer.isReadyForMoreMediaData,
+            hasPending: context.pendingAudioCount > 0,
+            clock: synchronizer.currentTime(),
+            lastQueuedEnd: context.lastAudioQueuedEnd,
+            now: now
+        ) {
+            _ = context.popPendingAudio()
+            context.audioStallDetector.reset()
+            context.consecutiveAudioDrops += 1
+            statsLock.withLock { _audioDropCount += 1 }
+            if context.consecutiveAudioDrops >= 2 {
+                generationGate.withCurrent(generation) { audioRenderer.flush() }
+                context.clearPendingAudio()
+                context.lastAudioQueuedEnd = nil
+                context.resetAudioTimeline(preservingFloor: false)
+                context.consecutiveAudioDrops = 0
+                LiveDiagnostics.record("player.audioDropped", fields: ["player": diagnosticID, "action": "flush"])
+            } else {
+                LiveDiagnostics.record("player.audioDropped", fields: ["player": diagnosticID, "action": "dropOne"])
+            }
+        }
+
+        return outcome
+    }
+
+    private func drainPendingVideo(
+        context: DecodeContext,
+        generation: UInt64,
+        spliceProgress: LiveSpliceProgress?
+    ) async throws -> Bool {
+        var delivered = false
+        guard isCurrent(generation) else { return false }
+
+        if isVideoOutputSuspended {
+            // iOS 后台纯音频 / macOS 窗口被遮挡最小化（非悬浮窗）时跳过视频硬解入队，
+            // 防止系统收回或降频硬解管线后阻塞队列或触发 resync 断音。
+            while isCurrent(generation), let item = context.popPendingVideo() {
+                context.needsSyncSample = true
+                context.lastEnqueuedVideoTimestamp = item.timestamp
+                spliceProgress?.update(lastVideo: item.timestamp, base: context.timestampBase)
+                delivered = true
+                if item.displayable {
+                    context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd,
+                        CMTimeAdd(item.pts, CMTime(seconds: 1.0 / 60, preferredTimescale: 60000)))
+                    if context.continuous && context.clockNeedsResume {
+                        await continueBufferedClock(context: context, generation: generation)
+                        context.clockNeedsResume = false
+                    }
+                    if !context.didStartClock { await startClockIfNeeded(context: context, generation: generation) }
+                }
+            }
+            context.lastVideoQueuedEnd = nil
+            context.videoStallDetector.reset()
+            return delivered
+        }
+
+        let renderer = videoRenderer
+        // 解码器被系统收回（后台、资源不足、切显卡/显示路径）时渲染器进入 failed，flush 后参考帧都没了。
+        // 下一个关键帧之前的帧解不出来，送进去只会花屏或继续失败。
+        let flushed = generationGate.withCurrent(generation) { () -> Bool in
+            guard renderer.status == .failed else { return false }
+            renderer.flush()
+            return true
+        } ?? false
+        if flushed {
+            context.clearPendingVideo()
+            context.lastVideoQueuedEnd = nil
+            context.needsSyncSample = true
+            context.videoStallDetector.reset()
+            LiveDiagnostics.record("player.rendererFlushed", fields: ["player": diagnosticID])
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        while isCurrent(generation), let item = context.peekPendingVideo() {
+            if context.needsSyncSample {
+                guard item.isKeyframe else {
+                    _ = context.popPendingVideo()
+                    continue
+                }
+                context.needsSyncSample = false
+            }
+            if !renderer.isReadyForMoreMediaData {
+                if synchronizer.rate == 0 {
+                    if context.didStartClock {
+                        await continueBufferedClock(context: context, generation: generation)
+                        context.clockNeedsResume = false
+                    } else {
+                        await startClockIfNeeded(context: context, generation: generation)
+                    }
+                    guard isCurrent(generation), renderer.isReadyForMoreMediaData else { break }
+                } else {
+                    break
+                }
+            }
+            let sample = try makeSampleBuffer(
+                data: item.avcc,
+                format: item.format,
+                pts: item.pts,
+                dts: item.dts,
+                isKeyframe: item.isKeyframe,
+                decodeOnly: !item.displayable
+            )
+            let enqueued = generationGate.withCurrent(generation) { () -> Bool in
+                guard !Task.isCancelled, renderer.isReadyForMoreMediaData else { return false }
+                renderer.enqueue(sample)
+                return true
+            } ?? false
+            guard enqueued else { break }
+
+            _ = context.popPendingVideo()
+            delivered = true
+            context.videoStallDetector.reset()
+            context.lastEnqueuedVideoTimestamp = item.timestamp
+            spliceProgress?.update(lastVideo: item.timestamp, base: context.timestampBase)
+            #if os(iOS)
+            pipFrames.append(sample, generation: generation)
+            #endif
+            // 只解码的帧不推进时间轴，也不能把暂停的时钟拉起来
+            guard item.displayable else { continue }
+            let videoEnd = CMTimeAdd(item.pts, CMTime(seconds: 1.0 / 60, preferredTimescale: 60000))
+            context.lastVideoQueuedEnd = context.lastVideoQueuedEnd.map { CMTimeMaximum($0, videoEnd) } ?? videoEnd
+            context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd, videoEnd)
+            if context.continuous && context.clockNeedsResume {
+                await continueBufferedClock(context: context, generation: generation)
+                context.clockNeedsResume = false
+            }
+            if !context.didStartClock { await startClockIfNeeded(context: context, generation: generation) }
+        }
+
+        if context.videoStallDetector.evaluate(
+            isReady: renderer.isReadyForMoreMediaData,
+            hasPending: context.pendingVideoCount > 0,
+            clock: synchronizer.currentTime(),
+            lastQueuedEnd: context.lastVideoQueuedEnd,
+            now: now
+        ) {
+            if context.didStartClock, synchronizer.rate > 0, audioRenderer.status != .failed {
+                // 仅当渲染器已播完所有已入队帧仍持续拒收超过阈值时，重建视频解码参考帧，绝不误杀正常 HWM→LWM 迟滞
+                await recoverVideoRendererOnly(context: context, generation: generation)
+            } else {
+                await resyncToLive(context: context, generation: generation, reason: "videoStall")
+            }
+        }
+
+        return delivered
     }
 
     /// 让硬件采样率尽量跟上流的采样率。
@@ -1426,108 +2124,19 @@ final class FLVLivePlayer {
         return sampleBuffer
     }
 
-    // MARK: - 入队与背压
+    // MARK: - 背压等待与管线恢复
 
-    private func enqueueVideo(_ sample: CMSampleBuffer, isKeyframe: Bool, displayable: Bool = true,
-                              context: DecodeContext, generation: UInt64) async {
-        guard isCurrent(generation) else { return }
-        if isVideoOutputSuspended {
-            // iOS 后台纯音频（非画中画）时跳过视频渲染层入队，防止系统收回硬解器后无限触发 resync 断音。
-            context.needsSyncSample = true
-            if displayable {
-                context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd,
-                    CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample), CMTime(seconds: 1.0 / 60, preferredTimescale: 60000)))
-                if context.continuous && context.clockNeedsResume {
-                    await continueBufferedClock(context: context, generation: generation)
-                    context.clockNeedsResume = false
-                }
-                if !context.didStartClock { await startClockIfNeeded(context: context, generation: generation) }
-            }
-            return
-        }
-        let renderer = videoRenderer
-        // 解码器被系统收回（后台、资源不足）时渲染器进入 failed，flush 后参考帧都没了。
-        // 下一个关键帧之前的帧解不出来，送进去只会花屏或继续失败。
-        let flushed = generationGate.withCurrent(generation) { () -> Bool in
-            guard renderer.status == .failed else { return false }
-            renderer.flush()
-            return true
-        } ?? false
-        if flushed {
-            context.needsSyncSample = true
-            LiveDiagnostics.record("player.rendererFlushed", fields: ["player": diagnosticID])
-        }
-        if context.needsSyncSample {
-            guard isKeyframe else { return }
-            context.needsSyncSample = false
-        }
-        await waitForRoom(renderer, generation: generation)
-        guard isCurrent(generation) else { return }
-        if !renderer.isReadyForMoreMediaData, synchronizer.rate == 0 {
-            await startClockIfNeeded(context: context, generation: generation)
-            await waitForRoom(renderer, generation: generation, limit: .milliseconds(500))
-        }
-        guard isCurrent(generation) else { return }
-        let enqueued = generationGate.withCurrent(generation) {
-            guard !Task.isCancelled, renderer.isReadyForMoreMediaData else { return false }
-            renderer.enqueue(sample)
-            return true
-        } ?? false
-        if enqueued {
-            #if os(iOS)
-            pipFrames.append(sample, generation: generation)
-            #endif
-            // 只解码的帧不推进时间轴，也不能把暂停的时钟拉起来
-            guard displayable else { return }
-            context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd,
-                CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample), CMTime(seconds: 1.0 / 60, preferredTimescale: 60000)))
-            if context.continuous && context.clockNeedsResume {
-                await continueBufferedClock(context: context, generation: generation)
-                context.clockNeedsResume = false
-            }
-            if !context.didStartClock { await startClockIfNeeded(context: context, generation: generation) }
-        } else if isCurrent(generation) {
-            await resyncToLive(context: context, generation: generation)
-        }
-    }
-
-    private func enqueueAudio(_ sample: CMSampleBuffer, context: DecodeContext, generation: UInt64) async {
-        guard isCurrent(generation) else { return }
-        generationGate.withCurrent(generation) {
-            if audioRenderer.status == .failed { audioRenderer.flush() }
-        }
-        await waitForRoom(audioRenderer, generation: generation)
-        guard isCurrent(generation) else { return }
-        if !audioRenderer.isReadyForMoreMediaData, synchronizer.rate == 0 {
-            await startClockIfNeeded(context: context, generation: generation)
-            await waitForRoom(audioRenderer, generation: generation, limit: .milliseconds(500))
-        }
-        guard isCurrent(generation) else { return }
-        generationGate.withCurrent(generation) {
-            guard !Task.isCancelled else { return }
-            guard audioRenderer.isReadyForMoreMediaData else {
-                // 只丢这一帧，它在时间轴上留下一个很短的空隙；清空整个队列会断掉
-                // 已排好的几百毫秒声音。连续拒收说明渲染器卡住了，才整体清空。
-                context.consecutiveAudioDrops += 1
-                if context.consecutiveAudioDrops >= 2 {
-                    audioRenderer.flush()
-                    context.resetAudioTimeline()
-                    context.consecutiveAudioDrops = 0
-                }
-                return
-            }
-            context.consecutiveAudioDrops = 0
-            audioRenderer.enqueue(sample)
-            context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd,
-                CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample), CMSampleBufferGetDuration(sample)))
-        }
-    }
-
-    /// 一次性线程安全唤醒器，配合 requestMediaDataWhenReady 替代 20ms 轮询。
+    /// 一次性线程安全唤醒器，配合 requestMediaDataWhenReady 实现零轮询事件驱动背压。
     private final class ReadyWaiter: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Void, Never>?
         private var finished = false
+
+        var isFinished: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return finished
+        }
 
         func attach(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
             lock.lock()
@@ -1552,6 +2161,13 @@ final class FLVLivePlayer {
         }
     }
 
+    /// 仅在 `readyQueue` 上串行读写的监听状态，杜绝重复注册或漏调 `stopRequestingMediaData()`。
+    private final class ReadyRegistrationState: @unchecked Sendable {
+        var videoRegistered = false
+        var audioRegistered = false
+        var timeoutItem: DispatchWorkItem?
+    }
+
     private struct SendableBox<T>: @unchecked Sendable {
         let value: T
     }
@@ -1561,20 +2177,35 @@ final class FLVLivePlayer {
         init(_ value: T) { self.value = value }
     }
 
-    /// 事件驱动背压等待：仅当渲染器队列腾出空位、超时或任务取消时唤醒，不再每 20ms 轮询空转 CPU。
-    private func waitForRoom(_ renderer: any AVQueuedSampleBufferRendering, generation: UInt64,
-                             limit: Duration = .milliseconds(1500)) async {
-        guard isCurrent(generation), !renderer.isReadyForMoreMediaData else { return }
+    /// 事件驱动双路背压等待：监听需要的视频/音频渲染器，任一腾出空位、进入 failed、
+    /// 超时或任务取消即刻唤醒；全部注册与反注册在 `readyQueue` 串行执行，彻底消除竞态与高频 Task 分配。
+    private func waitForAnyRoom(video waitVideo: Bool, audio waitAudio: Bool, generation: UInt64, limit: TimeInterval = 0.25) async {
+        guard isCurrent(generation), waitVideo || waitAudio else { return }
+        let vRenderer = videoRenderer
+        let aRenderer = audioRenderer
+        if waitVideo && (vRenderer.isReadyForMoreMediaData || vRenderer.status == .failed || isVideoOutputSuspended) { return }
+        if waitAudio && (aRenderer.isReadyForMoreMediaData || aRenderer.status == .failed) { return }
+
         let waiter = ReadyWaiter()
+        let state = ReadyRegistrationState()
         let queue = readyQueue
-        let rendererBox = SendableBox(value: renderer)
+        let vBox = SendableBox(value: vRenderer)
+        let aBox = SendableBox(value: aRenderer)
         let weakSelf = WeakBox(self)
-        let timeoutTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(for: limit)
-            queue.async {
-                if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+
+        let stopAll: @Sendable () -> Void = {
+            state.timeoutItem?.cancel()
+            state.timeoutItem = nil
+            if state.videoRegistered {
+                state.videoRegistered = false
+                vBox.value.stopRequestingMediaData()
+            }
+            if state.audioRegistered {
+                state.audioRegistered = false
+                aBox.value.stopRequestingMediaData()
             }
         }
+
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 if !waiter.attach(continuation) {
@@ -1582,29 +2213,85 @@ final class FLVLivePlayer {
                     return
                 }
                 queue.async {
-                    guard let player = weakSelf.value, player.isCurrent(generation), !rendererBox.value.isReadyForMoreMediaData else {
-                        if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+                    // 若 onCancel 已抢先完成，绝不再注册 requestMediaDataWhenReady
+                    guard !waiter.isFinished else { return }
+                    guard let player = weakSelf.value, player.isCurrent(generation) else {
+                        if waiter.finish() { stopAll() }
                         return
                     }
-                    rendererBox.value.requestMediaDataWhenReady(on: queue) {
-                        let done = weakSelf.value?.isCurrent(generation) != true || rendererBox.value.isReadyForMoreMediaData
-                        if done, waiter.finish() {
-                            rendererBox.value.stopRequestingMediaData()
+                    let videoDone = waitVideo && (vBox.value.isReadyForMoreMediaData || vBox.value.status == .failed || player.isVideoOutputSuspended)
+                    let audioDone = waitAudio && (aBox.value.isReadyForMoreMediaData || aBox.value.status == .failed)
+                    if videoDone || audioDone {
+                        if waiter.finish() { stopAll() }
+                        return
+                    }
+                    if waitVideo {
+                        state.videoRegistered = true
+                        vBox.value.requestMediaDataWhenReady(on: queue) {
+                            let player = weakSelf.value
+                            let done = player?.isCurrent(generation) != true
+                                || player?.isVideoOutputSuspended == true
+                                || vBox.value.isReadyForMoreMediaData
+                                || vBox.value.status == .failed
+                            if done, waiter.finish() { stopAll() }
                         }
                     }
+                    if waitAudio, !waiter.isFinished {
+                        state.audioRegistered = true
+                        aBox.value.requestMediaDataWhenReady(on: queue) {
+                            let done = weakSelf.value?.isCurrent(generation) != true
+                                || aBox.value.isReadyForMoreMediaData
+                                || aBox.value.status == .failed
+                            if done, waiter.finish() { stopAll() }
+                        }
+                    }
+                    guard !waiter.isFinished else { return }
+                    let item = DispatchWorkItem {
+                        if waiter.finish() { stopAll() }
+                    }
+                    state.timeoutItem = item
+                    queue.asyncAfter(deadline: .now() + max(0.01, limit), execute: item)
                 }
             }
         } onCancel: {
             queue.async {
-                if waiter.finish() { rendererBox.value.stopRequestingMediaData() }
+                if waiter.finish() { stopAll() }
             }
         }
-        timeoutTask.cancel()
+    }
+
+    /// 音频和时钟健康时，仅刷掉卡住的视频渲染器并等待下一个关键帧，全程不断音、不归零时钟。
+    @MainActor
+    private func recoverVideoRendererOnly(context: DecodeContext, generation: UInt64) async {
+        guard isCurrent(generation) else { return }
+        await scheduleVideoFlush(removingImage: false).value
+        guard isCurrent(generation) else { return }
+        #if os(iOS)
+        pipFrames.reset(streamGeneration: generation)
+        #endif
+        context.clearPendingVideo()
+        context.lastVideoQueuedEnd = nil
+        context.needsSyncSample = true
+        context.videoStallDetector.reset()
+        let count = statsLock.withLock { () -> Int in
+            _videoRecoverCount += 1
+            return _videoRecoverCount
+        }
+        LiveDiagnostics.record("player.videoRecovered", fields: [
+            "player": diagnosticID,
+            "count": String(count),
+            "clock": String(format: "%.1f", synchronizer.currentTime().seconds),
+        ])
     }
 
     @MainActor
-    private func resyncToLive(context: DecodeContext, generation: UInt64) async {
+    private func resyncToLive(context: DecodeContext, generation: UInt64, reason: String = "unknown") async {
         guard isCurrent(generation) else { return }
+        LiveDiagnostics.record("player.resync", fields: [
+            "player": diagnosticID,
+            "reason": reason,
+            "pipeline": pipelineDiagnostics,
+        ])
         synchronizer.setRate(0, time: .zero)
         await scheduleVideoFlush(removingImage: false).value
         // A new stream may have started while the renderer's async flush completed.
@@ -1613,30 +2300,48 @@ final class FLVLivePlayer {
         #if os(iOS)
         pipFrames.reset(streamGeneration: generation)
         #endif
+        context.clearPendingVideo()
+        context.clearPendingAudio()
         context.didStartClock = false
         context.didReceiveKeyframe = false
         context.clockNeedsResume = false
+        context.clockResumedAt = 0
         context.timestampBase = nil
         context.timeOffset = .zero
         context.lastQueuedEnd = .zero
+        context.lastAudioQueuedEnd = nil
+        context.lastVideoQueuedEnd = nil
         context.lastVideoTimestamp = nil
         context.lastAudioTimestamp = nil
+        context.lastEnqueuedVideoTimestamp = nil
+        context.lastEnqueuedAudioTimestamp = nil
         context.decodeOnlyThrough = nil
         context.dropAudioThrough = nil
         context.needsSyncSample = false
         context.awaitingRebase = false
         context.preRebaseWatermark = nil
         context.postRebaseAudioCount = 0
-        context.resetAudioTimeline()
-        resyncCount += 1
+        context.videoStallDetector.reset()
+        context.audioStallDetector.reset()
+        context.consecutiveAudioDrops = 0
+        context.resetAudioTimeline(preservingFloor: false)
+        statsLock.withLock { _resyncCount += 1 }
     }
 
-    @ObservationIgnored private(set) var resyncCount = 0
+    var resyncCount: Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _resyncCount
+    }
 
     @MainActor
     private func continueBufferedClock(context: DecodeContext, generation: UInt64) {
         guard isCurrent(generation), context.didStartClock else { return }
-        if synchronizer.rate == 0 { synchronizer.setRate(1, time: synchronizer.currentTime()) }
+        if synchronizer.rate == 0 {
+            synchronizer.setRate(1, time: synchronizer.currentTime())
+            context.clockResumedAt = ProcessInfo.processInfo.systemUptime
+            context.drainDetector.reset()
+        }
         if state != .playing { state = .playing }
     }
 
@@ -1644,14 +2349,19 @@ final class FLVLivePlayer {
     private func startClockIfNeeded(context: DecodeContext, generation: UInt64) {
         guard isCurrent(generation) else { return }
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
+        let now = ProcessInfo.processInfo.systemUptime
         guard !context.didStartClock else {
             if synchronizer.rate == 0 {
                 synchronizer.setRate(1.0, time: synchronizer.currentTime())
+                context.clockResumedAt = now
+                context.drainDetector.reset()
             }
             return
         }
         context.didStartClock = true
-        recoveryPolicy.playbackStarted(at: ProcessInfo.processInfo.systemUptime)
+        context.clockResumedAt = now
+        context.drainDetector.reset()
+        recoveryPolicy.playbackStarted(at: now)
         synchronizer.setRate(1.0, time: .zero)
         state = .playing
     }
