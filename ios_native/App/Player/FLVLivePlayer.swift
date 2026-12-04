@@ -75,6 +75,8 @@ final class FLVLivePlayer {
     @ObservationIgnored private var _audioDriftDropCount = 0
     @ObservationIgnored private var _audioDriftJumpCount = 0
     @ObservationIgnored private var _audioAutoFlushCount = 0
+    @ObservationIgnored private var _lastAudioEndSeconds: Double?
+    @ObservationIgnored private var _lastVideoEndSeconds: Double?
     var receivedBytes: Int {
         statsLock.lock()
         defer { statsLock.unlock() }
@@ -196,6 +198,19 @@ final class FLVLivePlayer {
             let isKeyframe: Bool
             let displayable: Bool
             var bytes: Int { avcc.count }
+
+            func asDecodeOnly() -> PendingVideo {
+                guard displayable else { return self }
+                return PendingVideo(
+                    avcc: avcc,
+                    format: format,
+                    pts: pts,
+                    dts: dts,
+                    timestamp: timestamp,
+                    isKeyframe: isKeyframe,
+                    displayable: false
+                )
+            }
         }
 
         struct PendingAudio {
@@ -252,6 +267,10 @@ final class FLVLivePlayer {
         /// 渲染器真实卡死检测器（校验渲染器内仍有未来帧时不误判）
         var videoStallDetector = LiveRendererStallDetector()
         var audioStallDetector = LiveRendererStallDetector()
+        /// 记录上一轮视频输出是否处于暂停态，恢复时先 flush 并重放最近 GOP 避免定格等关键帧
+        var videoWasSuspended = false
+        /// 压缩态最近单 GOP 缓存，用于切回窗口/前台时零等待重建解码参考帧
+        var recentVideoGOP = LiveVideoGOPCache<PendingVideo>()
         /// 漂移诊断限频时间戳
         var lastDriftLogAt: TimeInterval = 0
 
@@ -285,6 +304,20 @@ final class FLVLivePlayer {
             pendingVideo.removeAll(keepingCapacity: true)
             pendingVideoCursor = 0
             pendingVideoBytes = 0
+        }
+
+        func prependPendingVideo(_ items: [PendingVideo]) {
+            guard !items.isEmpty else { return }
+            let tail: ArraySlice<PendingVideo> = pendingVideoCursor < pendingVideo.count
+                ? pendingVideo[pendingVideoCursor...]
+                : []
+            var combined: [PendingVideo] = []
+            combined.reserveCapacity(items.count + tail.count)
+            combined.append(contentsOf: items)
+            combined.append(contentsOf: tail)
+            pendingVideo = combined
+            pendingVideoCursor = 0
+            pendingVideoBytes = combined.reduce(0) { $0 + $1.bytes }
         }
 
         func appendPendingAudio(_ item: PendingAudio) {
@@ -509,9 +542,14 @@ final class FLVLivePlayer {
         let aDriftDrop = _audioDriftDropCount
         let aDriftJump = _audioDriftJumpCount
         let aFlush = _audioAutoFlushCount
+        let aEnd = _lastAudioEndSeconds
+        let vEnd = _lastVideoEndSeconds
         statsLock.unlock()
-        return "vRdy=\(video) aRdy=\(audio) "
+        let aLead = aEnd.map { String(format: "%.2f", $0 - clock) } ?? "-"
+        let vLead = vEnd.map { String(format: "%.2f", $0 - clock) } ?? "-"
+        return "vRdy=\(video) aRdy=\(audio) vSusp=\(isVideoOutputSuspended) "
             + "clock=\(String(format: "%.1f", clock)) rate=\(synchronizer.rate.description) "
+            + "aLead=\(aLead) vLead=\(vLead) "
             + "vStatus=\(statusText) aStatus=\(audioStatusText) "
             + "resync=\(resync) vRec=\(vRec) aDrop=\(aDrop) aDrift=\(aDriftDrop)/\(aDriftJump) aFlush=\(aFlush) "
             + "size=\(videoSize.map { "\(Int($0.width).description)x\(Int($0.height).description)" } ?? "-")"
@@ -533,6 +571,8 @@ final class FLVLivePlayer {
         _bufferedSeconds = 0
         _bufferedBytes = 0
         _isRenewingStream = false
+        _lastAudioEndSeconds = nil
+        _lastVideoEndSeconds = nil
         statsLock.unlock()
         #if os(macOS)
         endPlaybackActivity()
@@ -1049,6 +1089,7 @@ final class FLVLivePlayer {
                         nextContext.didStartClock = context.didStartClock
                         nextContext.clockNeedsResume = context.clockNeedsResume
                         nextContext.clockResumedAt = context.clockResumedAt
+                        nextContext.videoWasSuspended = context.videoWasSuspended
                         // 换流以已真正送入各自渲染器的最后时间戳为准，避免被未入队的 pending 缓冲干扰
                         let deliveredVideo = context.lastEnqueuedVideoTimestamp ?? context.lastVideoTimestamp
                         let mode: String
@@ -1380,6 +1421,15 @@ final class FLVLivePlayer {
                     }
                     continue
                 }
+                if haveBufferedToFeed, isSuspendedAudioLeadCapped(context: context) {
+                    // 视频暂停且音频超前已达安全上限：把其余压缩数据留在 LiveTagBuffer，短睡避开忙等并保证切回 ≤50ms 响应
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                    if now - lastReport >= 1 {
+                        lastReport = now
+                        reportBuffer(snapshot, renewing: preparation != nil, generation: generation)
+                    }
+                    continue
+                }
             }
             if context.didStartClock, refill == nil, context.pendingAudioCount == 0 {
                 let drainTarget = LiveAudioDrainDetector.drainTarget(
@@ -1510,6 +1560,19 @@ final class FLVLivePlayer {
         var audioLateUnderrun = false
     }
 
+    private func isSuspendedAudioLeadCapped(context: DecodeContext) -> Bool {
+        guard isVideoOutputSuspended,
+              context.continuous,
+              context.decodeOnlyThrough == nil,
+              context.didStartClock,
+              !context.clockNeedsResume else { return false }
+        return !LiveSuspendedAudioPacer.shouldAcceptMoreTags(
+            audioQueuedEnd: context.lastAudioQueuedEnd,
+            clock: synchronizer.currentTime(),
+            rate: synchronizer.rate
+        )
+    }
+
     private func canAcceptMoreTags(context: DecodeContext) -> Bool {
         let splicing = context.decodeOnlyThrough != nil
         let videoCap = splicing ? Self.maxSplicePendingVideoCount : Self.maxPendingVideoCount
@@ -1517,6 +1580,9 @@ final class FLVLivePlayer {
         let videoRoom = isVideoOutputSuspended || (context.pendingVideoCount < videoCap && context.pendingVideoBytes < videoByteCap)
         let audioRoom = context.pendingAudioCount < Self.maxPendingAudioCount
         guard videoRoom && audioRoom else { return false }
+        if isSuspendedAudioLeadCapped(context: context) {
+            return false
+        }
         // 稳态播放（非换流重叠消化）时，仅当至少一条渲染管线仍可接收数据时才继续从 LiveTagBuffer 抽包，
         // 把其余缓冲留在 LiveTagBuffer 中，避免将其抽成 0s 或把音视频时间差拉大到数秒。
         if !splicing, context.didStartClock, !context.clockNeedsResume {
@@ -1618,6 +1684,7 @@ final class FLVLivePlayer {
         let previousAudioEnd = context.lastAudioQueuedEnd ?? context.audioTimeline.lastEnd
         context.clearPendingVideo()
         context.clearPendingAudio()
+        context.recentVideoGOP.clear()
         context.preRebaseWatermark = context.lastAudioTimestamp ?? context.lastVideoTimestamp
         context.postRebaseAudioCount = 0
         let anchorEnd = CMTimeMaximum(context.lastQueuedEnd, previousAudioEnd ?? .zero)
@@ -1719,6 +1786,7 @@ final class FLVLivePlayer {
         if consumeAudioReset() {
             context.clearPendingAudio()
             context.lastAudioQueuedEnd = nil
+            statsLock.withLock { _lastAudioEndSeconds = nil }
             context.resetAudioTimeline(preservingFloor: false)
             context.audioStallDetector.reset()
             context.consecutiveAudioDrops = 0
@@ -1732,6 +1800,7 @@ final class FLVLivePlayer {
         if let failedReason {
             context.clearPendingAudio()
             context.lastAudioQueuedEnd = nil
+            statsLock.withLock { _lastAudioEndSeconds = nil }
             context.resetAudioTimeline(preservingFloor: false)
             context.audioStallDetector.reset()
             context.consecutiveAudioDrops = 0
@@ -1804,6 +1873,7 @@ final class FLVLivePlayer {
                     generationGate.withCurrent(generation) { audioRenderer.flush() }
                     context.clearPendingAudio()
                     context.lastAudioQueuedEnd = nil
+                    statsLock.withLock { _lastAudioEndSeconds = nil }
                     context.resetAudioTimeline(preservingFloor: false)
                     context.consecutiveAudioDrops = 0
                     context.audioStallDetector.reset()
@@ -1818,6 +1888,7 @@ final class FLVLivePlayer {
             let end = CMTimeAdd(pts, CMSampleBufferGetDuration(sample))
             context.lastEnqueuedAudioTimestamp = item.timestamp
             context.lastAudioQueuedEnd = end
+            statsLock.withLock { _lastAudioEndSeconds = end.seconds }
             context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd, end)
 
             if context.continuous && context.clockNeedsResume && context.didStartClock
@@ -1856,6 +1927,7 @@ final class FLVLivePlayer {
                 generationGate.withCurrent(generation) { audioRenderer.flush() }
                 context.clearPendingAudio()
                 context.lastAudioQueuedEnd = nil
+                statsLock.withLock { _lastAudioEndSeconds = nil }
                 context.resetAudioTimeline(preservingFloor: false)
                 context.consecutiveAudioDrops = 0
                 LiveDiagnostics.record("player.audioDropped", fields: ["player": diagnosticID, "action": "flush"])
@@ -1877,8 +1949,10 @@ final class FLVLivePlayer {
 
         if isVideoOutputSuspended {
             // iOS 后台纯音频 / macOS 窗口被遮挡最小化（非悬浮窗）时跳过视频硬解入队，
-            // 防止系统收回或降频硬解管线后阻塞队列或触发 resync 断音。
+            // 同时仅缓存最近单个压缩 GOP，切回时零等待重放并重建参考帧。
+            context.videoWasSuspended = true
             while isCurrent(generation), let item = context.popPendingVideo() {
+                context.recentVideoGOP.record(item, isKeyframe: item.isKeyframe, bytes: item.bytes)
                 context.needsSyncSample = true
                 context.lastEnqueuedVideoTimestamp = item.timestamp
                 spliceProgress?.update(lastVideo: item.timestamp, base: context.timestampBase)
@@ -1894,8 +1968,15 @@ final class FLVLivePlayer {
                 }
             }
             context.lastVideoQueuedEnd = nil
+            statsLock.withLock { _lastVideoEndSeconds = nil }
             context.videoStallDetector.reset()
             return delivered
+        }
+
+        if context.videoWasSuspended {
+            context.videoWasSuspended = false
+            await resumeVideoAfterSuspension(context: context, generation: generation)
+            guard isCurrent(generation) else { return delivered }
         }
 
         let renderer = videoRenderer
@@ -1908,7 +1989,9 @@ final class FLVLivePlayer {
         } ?? false
         if flushed {
             context.clearPendingVideo()
+            context.recentVideoGOP.clear()
             context.lastVideoQueuedEnd = nil
+            statsLock.withLock { _lastVideoEndSeconds = nil }
             context.needsSyncSample = true
             context.videoStallDetector.reset()
             LiveDiagnostics.record("player.rendererFlushed", fields: ["player": diagnosticID])
@@ -1952,6 +2035,7 @@ final class FLVLivePlayer {
             guard enqueued else { break }
 
             _ = context.popPendingVideo()
+            context.recentVideoGOP.record(item, isKeyframe: item.isKeyframe, bytes: item.bytes)
             delivered = true
             context.videoStallDetector.reset()
             context.lastEnqueuedVideoTimestamp = item.timestamp
@@ -1963,6 +2047,9 @@ final class FLVLivePlayer {
             guard item.displayable else { continue }
             let videoEnd = CMTimeAdd(item.pts, CMTime(seconds: 1.0 / 60, preferredTimescale: 60000))
             context.lastVideoQueuedEnd = context.lastVideoQueuedEnd.map { CMTimeMaximum($0, videoEnd) } ?? videoEnd
+            if let vEnd = context.lastVideoQueuedEnd?.seconds {
+                statsLock.withLock { _lastVideoEndSeconds = vEnd }
+            }
             context.lastQueuedEnd = CMTimeMaximum(context.lastQueuedEnd, videoEnd)
             if context.continuous && context.clockNeedsResume {
                 await continueBufferedClock(context: context, generation: generation)
@@ -2260,6 +2347,48 @@ final class FLVLivePlayer {
         }
     }
 
+    /// 切回可见窗口/前台恢复视频输出前，仅刷掉可能已过期或失效的视频渲染器（保留最后一帧不黑屏），
+    /// 返回当前同步器时钟以决定重放 GOP 中哪些帧只解码不显示。
+    @MainActor
+    private func flushVideoForResume(generation: UInt64) async -> CMTime? {
+        guard isCurrent(generation) else { return nil }
+        await scheduleVideoFlush(removingImage: false).value
+        guard isCurrent(generation) else { return nil }
+        #if os(iOS)
+        pipFrames.reset(streamGeneration: generation)
+        #endif
+        return synchronizer.currentTime()
+    }
+
+    private func resumeVideoAfterSuspension(context: DecodeContext, generation: UInt64) async {
+        guard let clock = await flushVideoForResume(generation: generation), isCurrent(generation) else { return }
+        context.lastVideoQueuedEnd = nil
+        statsLock.withLock { _lastVideoEndSeconds = nil }
+        context.videoStallDetector.reset()
+        let replay = context.recentVideoGOP.replayFrames(
+            clock: clock,
+            pts: { $0.pts },
+            markDecodeOnly: { $0.asDecodeOnly() }
+        )
+        context.recentVideoGOP.clear()
+        let decodeOnlyCount: Int
+        if !replay.isEmpty {
+            decodeOnlyCount = replay.reduce(0) { $0 + ($1.displayable ? 0 : 1) }
+            context.prependPendingVideo(replay)
+            context.needsSyncSample = false
+        } else {
+            decodeOnlyCount = 0
+            context.needsSyncSample = true
+        }
+        LiveDiagnostics.record("player.videoResumed", fields: [
+            "player": diagnosticID,
+            "gopFrames": String(replay.count),
+            "decodeOnly": String(decodeOnlyCount),
+            "fallbackSync": String(replay.isEmpty),
+            "clock": String(format: "%.1f", clock.seconds),
+        ])
+    }
+
     /// 音频和时钟健康时，仅刷掉卡住的视频渲染器并等待下一个关键帧，全程不断音、不归零时钟。
     @MainActor
     private func recoverVideoRendererOnly(context: DecodeContext, generation: UInt64) async {
@@ -2270,7 +2399,9 @@ final class FLVLivePlayer {
         pipFrames.reset(streamGeneration: generation)
         #endif
         context.clearPendingVideo()
+        context.recentVideoGOP.clear()
         context.lastVideoQueuedEnd = nil
+        statsLock.withLock { _lastVideoEndSeconds = nil }
         context.needsSyncSample = true
         context.videoStallDetector.reset()
         let count = statsLock.withLock { () -> Int in
@@ -2302,6 +2433,12 @@ final class FLVLivePlayer {
         #endif
         context.clearPendingVideo()
         context.clearPendingAudio()
+        context.recentVideoGOP.clear()
+        context.videoWasSuspended = false
+        statsLock.withLock {
+            _lastAudioEndSeconds = nil
+            _lastVideoEndSeconds = nil
+        }
         context.didStartClock = false
         context.didReceiveKeyframe = false
         context.clockNeedsResume = false

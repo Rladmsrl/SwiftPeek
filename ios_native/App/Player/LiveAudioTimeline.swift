@@ -201,3 +201,98 @@ struct LiveRendererStallDetector {
         return now - since >= timeout
     }
 }
+
+/// 视频输出暂停（macOS 窗口遮挡 / iOS 后台纯音频）期间的音频超前限流器。
+///
+/// macOS 的 `AVSampleBufferAudioRenderer` 可接收容量远超视频渲染器；若暂停视频时
+/// 不限制音频超前量，会把 `LiveTagBuffer` 里的数秒缓冲瞬间抽空并把视频全丢掉，
+/// 切回前台时下一个关键帧的 PTS 会落在当前时钟 5~8 秒之后，导致画面长时间定格。
+/// 将音频队列控制在略高于时钟的安全水位，既保障不断音，又把其余压缩数据留在缓冲里。
+struct LiveSuspendedAudioPacer {
+    /// 视频暂停时允许音频队列领先同步器时钟的上限（低于视频渲染器 2.0s HWM，切回后可一次排空）
+    static let maxLeadSeconds: TimeInterval = 1.5
+
+    static func shouldAcceptMoreTags(
+        audioQueuedEnd: CMTime?,
+        clock: CMTime,
+        rate: Float,
+        maxLead: TimeInterval = maxLeadSeconds
+    ) -> Bool {
+        guard rate > 0,
+              let audioQueuedEnd,
+              audioQueuedEnd.isValid, audioQueuedEnd.isNumeric,
+              clock.isValid, clock.isNumeric else {
+            return true
+        }
+        return CMTimeSubtract(audioQueuedEnd, clock).seconds < maxLead
+    }
+}
+
+/// 压缩态最近单个 GOP 缓存（仅保存最近关键帧及后续压缩帧，不解码、不存像素）。
+///
+/// 窗口被遮挡或切后台暂停视频渲染期间，音频仍在推进；切回前台时先 flush 视频渲染器，
+/// 再把本缓存从最近关键帧重放：早于当前时钟的帧标记为 `decodeOnly` 建立参考帧，
+/// 不早于时钟的帧正常显示，从而免去等待下一个 2~4 秒关键帧的画面定格。
+struct LiveVideoGOPCache<Frame> {
+    static var defaultMaxFrames: Int { 300 }
+    static var defaultMaxBytes: Int { 6 * 1024 * 1024 }
+
+    let maxFrames: Int
+    let maxBytes: Int
+    private var frames: [Frame] = []
+    private(set) var totalBytes = 0
+    private var valid = false
+
+    init(maxFrames: Int = 300, maxBytes: Int = 6 * 1024 * 1024) {
+        self.maxFrames = max(1, maxFrames)
+        self.maxBytes = max(1, maxBytes)
+    }
+
+    var isEmpty: Bool { !valid || frames.isEmpty }
+    var count: Int { valid ? frames.count : 0 }
+
+    mutating func clear() {
+        frames.removeAll(keepingCapacity: true)
+        totalBytes = 0
+        valid = false
+    }
+
+    mutating func record(_ frame: Frame, isKeyframe: Bool, bytes: Int) {
+        if isKeyframe {
+            frames.removeAll(keepingCapacity: true)
+            totalBytes = 0
+            guard bytes <= maxBytes else {
+                valid = false
+                return
+            }
+            frames.append(frame)
+            totalBytes = bytes
+            valid = true
+            return
+        }
+        guard valid else { return }
+        guard frames.count + 1 <= maxFrames, totalBytes + bytes <= maxBytes else {
+            clear()
+            return
+        }
+        frames.append(frame)
+        totalBytes += bytes
+    }
+
+    /// 按当前播放时钟生成恢复队列：早于 `clock` 的帧转成只解码参考帧，不早于 `clock` 的保持可显示。
+    func replayFrames(
+        clock: CMTime,
+        pts: (Frame) -> CMTime,
+        markDecodeOnly: (Frame) -> Frame
+    ) -> [Frame] {
+        guard valid, !frames.isEmpty else { return [] }
+        let clockValid = clock.isValid && clock.isNumeric
+        return frames.map { frame in
+            let framePTS = pts(frame)
+            if clockValid, framePTS.isValid, framePTS.isNumeric, CMTimeCompare(framePTS, clock) < 0 {
+                return markDecodeOnly(frame)
+            }
+            return frame
+        }
+    }
+}

@@ -21,6 +21,9 @@ final class MacRoomSession {
     private var generation = 0
     private var operation: Task<Void, Never>?
     private var telemetry: Task<Void, Never>?
+    private var videoSuspendTask: Task<Void, Never>?
+    /// 短暂切应用（1~2 秒内切回）不暂停视频输出，避免无谓的 flush 与重解。
+    private static let videoSuspendGrace: Duration = .seconds(1.5)
     private var settings: AppSettings?
     private var library: LibraryStore?
 
@@ -116,11 +119,38 @@ final class MacRoomSession {
         loadRoom(autoplay: true, selection: selection)
     }
 
-    /// 悬浮小窗仍可见画面与弹幕；仅当主窗口被遮挡/最小化且未开小窗时暂停弹幕与视频渲染输出，避免阻塞音频。
+    /// 悬浮小窗仍可见画面与弹幕；仅当主窗口被遮挡/最小化且未开小窗时暂停弹幕，
+    /// 并在短延迟后暂停视频渲染输出，避免阻塞音频的同时消除快速切换应用带来的画面定格。
     private func updateVisibility() {
         let hidden = windowOccluded && !pipActive
         store.setDanmakuDeliveryEnabled(!hidden)
-        player.isVideoOutputSuspended = hidden
+        if hidden {
+            guard opened, !player.isVideoOutputSuspended, videoSuspendTask == nil else { return }
+            videoSuspendTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: Self.videoSuspendGrace) } catch { return }
+                guard let self, self.opened, self.windowOccluded && !self.pipActive else { return }
+                self.videoSuspendTask = nil
+                self.player.isVideoOutputSuspended = true
+                LiveDiagnostics.record("room.visibility", roomID: self.roomID, fields: [
+                    "player": self.player.diagnosticID,
+                    "occluded": "true",
+                    "pip": "false",
+                    "vSusp": "true",
+                ])
+            }
+        } else {
+            videoSuspendTask?.cancel()
+            videoSuspendTask = nil
+            if player.isVideoOutputSuspended {
+                player.isVideoOutputSuspended = false
+                LiveDiagnostics.record("room.visibility", roomID: roomID, fields: [
+                    "player": player.diagnosticID,
+                    "occluded": String(windowOccluded),
+                    "pip": String(pipActive),
+                    "vSusp": "false",
+                ])
+            }
+        }
     }
 
     /// Resume using a fresh signed URL without discarding the user's choices.
@@ -226,6 +256,8 @@ final class MacRoomSession {
         operation = nil
         telemetry?.cancel()
         telemetry = nil
+        videoSuspendTask?.cancel()
+        videoSuspendTask = nil
         isWorking = false
         settings?.playerVolume = player.volume
         pip.detach()

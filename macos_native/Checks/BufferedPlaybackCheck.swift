@@ -510,5 +510,51 @@ struct BufferedPlaybackCheck {
         precondition(!stall.evaluate(isReady: true, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 202.0))
         precondition(!stall.evaluate(isReady: false, hasPending: true, clock: drainedClock, lastQueuedEnd: futureEnd, now: 202.5))
         print("PASS: LiveRendererStallDetector protects healthy HWM->LWM hysteresis and detects genuine post-drain stalls")
+
+        // LiveSuspendedAudioPacer: cap audio lead while video output is suspended so LiveTagBuffer is never drained empty,
+        // while keeping startup/paused clock unblocked.
+        let pacerClock = CMTime(seconds: 350.0, preferredTimescale: 1000)
+        precondition(LiveSuspendedAudioPacer.shouldAcceptMoreTags(audioQueuedEnd: nil, clock: pacerClock, rate: 1.0))
+        precondition(LiveSuspendedAudioPacer.shouldAcceptMoreTags(audioQueuedEnd: CMTime(seconds: 351.0, preferredTimescale: 1000), clock: pacerClock, rate: 1.0))
+        precondition(!LiveSuspendedAudioPacer.shouldAcceptMoreTags(audioQueuedEnd: CMTime(seconds: 351.6, preferredTimescale: 1000), clock: pacerClock, rate: 1.0),
+                     "Suspended audio pacer allowed draining past maxLeadSeconds")
+        precondition(!LiveSuspendedAudioPacer.shouldAcceptMoreTags(audioQueuedEnd: CMTime(seconds: 353.5, preferredTimescale: 1000), clock: pacerClock, rate: 1.0))
+        precondition(LiveSuspendedAudioPacer.shouldAcceptMoreTags(audioQueuedEnd: CMTime(seconds: 353.5, preferredTimescale: 1000), clock: pacerClock, rate: 0.0),
+                     "Paused synchronizer must not be throttled by suspended audio pacer")
+        print("PASS: LiveSuspendedAudioPacer caps audio lead during video suspension without draining LiveTagBuffer")
+
+        // LiveVideoGOPCache: retains the latest compressed GOP starting from a keyframe, marks frames before resume clock
+        // as decodeOnly while keeping frames at/after clock displayable, resets on next keyframe, and clears on cap overflow.
+        struct TestFrame: Equatable {
+            let pts: CMTime
+            let isKeyframe: Bool
+            let displayable: Bool
+            func asDecodeOnly() -> TestFrame { TestFrame(pts: pts, isKeyframe: isKeyframe, displayable: false) }
+        }
+        var gop = LiveVideoGOPCache<TestFrame>(maxFrames: 4, maxBytes: 100)
+        // Non-keyframe before first keyframe must be ignored.
+        gop.record(TestFrame(pts: CMTime(seconds: 9.5, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 10)
+        precondition(gop.isEmpty)
+        gop.record(TestFrame(pts: CMTime(seconds: 10.0, preferredTimescale: 1000), isKeyframe: true, displayable: true), isKeyframe: true, bytes: 20)
+        gop.record(TestFrame(pts: CMTime(seconds: 10.5, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 15)
+        // New keyframe replaces previous GOP.
+        gop.record(TestFrame(pts: CMTime(seconds: 12.0, preferredTimescale: 1000), isKeyframe: true, displayable: true), isKeyframe: true, bytes: 25)
+        gop.record(TestFrame(pts: CMTime(seconds: 12.4, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 15)
+        gop.record(TestFrame(pts: CMTime(seconds: 13.0, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 15)
+        gop.record(TestFrame(pts: CMTime(seconds: 13.5, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 15)
+        precondition(gop.count == 4 && gop.totalBytes == 70)
+        let replayed = gop.replayFrames(
+            clock: CMTime(seconds: 13.0, preferredTimescale: 1000),
+            pts: { $0.pts },
+            markDecodeOnly: { $0.asDecodeOnly() }
+        )
+        precondition(replayed.count == 4)
+        precondition(replayed[0].isKeyframe && !replayed[0].displayable, "Pre-clock keyframe was not marked decodeOnly")
+        precondition(!replayed[1].displayable, "Pre-clock P-frame was not marked decodeOnly")
+        precondition(replayed[2].displayable && replayed[3].displayable, "At/post-clock frames lost displayable flag")
+        // Exceeding maxFrames invalidates and clears the cache safely.
+        gop.record(TestFrame(pts: CMTime(seconds: 14.0, preferredTimescale: 1000), isKeyframe: false, displayable: true), isKeyframe: false, bytes: 10)
+        precondition(gop.isEmpty && gop.count == 0 && gop.totalBytes == 0, "Oversized GOP did not clear safely")
+        print("PASS: LiveVideoGOPCache replays latest GOP with decodeOnly reference prefix and enforces size caps")
     }
 }
