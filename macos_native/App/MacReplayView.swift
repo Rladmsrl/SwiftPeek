@@ -81,6 +81,7 @@ struct MacReplayView: View {
             resolved.isReleasedWhenClosed = false
             isFullscreen = resolved.styleMask.contains(.fullScreen)
             windowOccluded = !resolved.occlusionState.contains(.visible)
+            player.isWindowOccluded = windowOccluded
             player.onPiPRestore = { [weak resolved] in
                 resolved?.deminiaturize(nil)
                 resolved?.makeKeyAndOrderFront(nil)
@@ -93,6 +94,7 @@ struct MacReplayView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { notification in
             guard let changed = notification.object as? NSWindow, changed === window else { return }
             windowOccluded = !changed.occlusionState.contains(.visible)
+            player.isWindowOccluded = windowOccluded
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
             if let target = notification.object as? NSWindow, target === window { isFullscreen = true }

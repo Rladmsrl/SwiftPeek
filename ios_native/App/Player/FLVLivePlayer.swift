@@ -51,15 +51,22 @@ final class FLVLivePlayer {
         didSet {
             if state != oldValue {
                 LiveDiagnostics.record("player.state", fields: ["player": diagnosticID, "state": String(describing: state)])
+                #if os(macOS)
+                syncDisplaySleepActivity(state: state)
+                #endif
             }
         }
     }
     #if os(macOS)
     /// The display layer has exactly one geometry owner at a time.
     var isInFloatingWindow = false
-    /// 播放期间禁用 macOS App Nap，避免切后台听直播或长时间不操作时定时器与网络回调被系统合并节流。
+    /// 播放期间禁用 macOS App Nap，避免切后台听直播或长时间不操作时定时器与网络回调被系统合并节流；
+    /// 画面可见且处于播放/缓冲状态时额外阻止显示器休眠，避免看直播时自动息屏锁屏。
     @ObservationIgnored private let activityLock = NSLock()
     @ObservationIgnored private var playbackActivity: (any NSObjectProtocol)?
+    @ObservationIgnored private var displaySleepActivity: (any NSObjectProtocol)?
+    @ObservationIgnored private var _statePreventsDisplaySleep = false
+    @ObservationIgnored private var _videoOutputSuspendedForSleep = false
     #endif
     let diagnosticID = UUID().uuidString
     private let audioSessionOwner = UUID()
@@ -114,8 +121,14 @@ final class FLVLivePlayer {
         }
         set {
             videoOutputLock.lock()
+            let changed = _isVideoOutputSuspended != newValue
             _isVideoOutputSuspended = newValue
             videoOutputLock.unlock()
+            #if os(macOS)
+            if changed {
+                syncDisplaySleepActivity(videoOutputSuspended: newValue)
+            }
+            #endif
         }
     }
     var isMuted = false {
@@ -580,6 +593,22 @@ final class FLVLivePlayer {
     }
 
     #if os(macOS)
+    static func shouldPreventDisplaySleep(for state: State, videoOutputSuspended: Bool) -> Bool {
+        guard !videoOutputSuspended else { return false }
+        switch state {
+        case .playing, .buffering:
+            return true
+        case .idle, .connecting, .reconnecting, .waitingForNetwork, .failed:
+            return false
+        }
+    }
+
+    var isPreventingDisplaySleep: Bool {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        return displaySleepActivity != nil
+    }
+
     private func beginPlaybackActivity() {
         activityLock.lock()
         defer { activityLock.unlock() }
@@ -592,11 +621,44 @@ final class FLVLivePlayer {
 
     private func endPlaybackActivity() {
         activityLock.lock()
-        let token = playbackActivity
+        let playbackToken = playbackActivity
         playbackActivity = nil
+        let displayToken = displaySleepActivity
+        displaySleepActivity = nil
+        _statePreventsDisplaySleep = false
         activityLock.unlock()
-        if let token {
-            ProcessInfo.processInfo.endActivity(token)
+        if let playbackToken {
+            ProcessInfo.processInfo.endActivity(playbackToken)
+        }
+        if let displayToken {
+            ProcessInfo.processInfo.endActivity(displayToken)
+        }
+    }
+
+    private func syncDisplaySleepActivity(state: State? = nil, videoOutputSuspended: Bool? = nil) {
+        var tokenToEnd: (any NSObjectProtocol)?
+        activityLock.lock()
+        if let state {
+            _statePreventsDisplaySleep = Self.shouldPreventDisplaySleep(for: state, videoOutputSuspended: false)
+        }
+        if let videoOutputSuspended {
+            _videoOutputSuspendedForSleep = videoOutputSuspended
+        }
+        let shouldPrevent = _statePreventsDisplaySleep && !_videoOutputSuspendedForSleep
+        if shouldPrevent {
+            if displaySleepActivity == nil {
+                displaySleepActivity = ProcessInfo.processInfo.beginActivity(
+                    options: .idleDisplaySleepDisabled,
+                    reason: "SwiftPeek live video playback"
+                )
+            }
+        } else if let token = displaySleepActivity {
+            displaySleepActivity = nil
+            tokenToEnd = token
+        }
+        activityLock.unlock()
+        if let tokenToEnd {
+            ProcessInfo.processInfo.endActivity(tokenToEnd)
         }
     }
     #endif

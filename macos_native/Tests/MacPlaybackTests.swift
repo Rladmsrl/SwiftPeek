@@ -40,3 +40,64 @@ struct FLVTransportTests {
         #expect(throws: LivePlayerError.self) { try parser.nextTag() }
     }
 }
+
+@Suite("Mac 播放防息屏")
+struct MacDisplaySleepTests {
+    @Test("仅在可见播放或缓冲状态下阻止显示器休眠")
+    func liveDisplaySleepPolicy() {
+        #expect(FLVLivePlayer.shouldPreventDisplaySleep(for: .playing, videoOutputSuspended: false))
+        #expect(FLVLivePlayer.shouldPreventDisplaySleep(for: .buffering, videoOutputSuspended: false))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .playing, videoOutputSuspended: true))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .buffering, videoOutputSuspended: true))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .idle, videoOutputSuspended: false))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .connecting, videoOutputSuspended: false))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .reconnecting(attempt: 1), videoOutputSuspended: false))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .waitingForNetwork, videoOutputSuspended: false))
+        #expect(!FLVLivePlayer.shouldPreventDisplaySleep(for: .failed("offline"), videoOutputSuspended: false))
+    }
+
+    @Test("直播播放器状态与可见性切换时正确申请和释放防息屏断言")
+    @MainActor
+    func liveDisplaySleepAssertionLifecycle() {
+        let player = FLVLivePlayer()
+        #expect(!player.isPreventingDisplaySleep)
+
+        player.state = .connecting
+        #expect(!player.isPreventingDisplaySleep)
+
+        player.state = .buffering
+        #expect(player.isPreventingDisplaySleep)
+
+        player.state = .playing
+        #expect(player.isPreventingDisplaySleep)
+
+        player.isVideoOutputSuspended = true
+        #expect(!player.isPreventingDisplaySleep)
+
+        player.isVideoOutputSuspended = false
+        #expect(player.isPreventingDisplaySleep)
+
+        player.state = .waitingForNetwork
+        #expect(!player.isPreventingDisplaySleep)
+
+        player.state = .playing
+        #expect(player.isPreventingDisplaySleep)
+
+        player.stop()
+        #expect(!player.isPreventingDisplaySleep)
+    }
+
+    @Test("录像播放器在可见时默认开启防息屏，遮挡时释放")
+    @MainActor
+    func replayDisplaySleepPolicy() {
+        let replay = ReplayPlayer()
+        #expect(replay.player.preventsDisplaySleepDuringVideoPlayback)
+
+        replay.isWindowOccluded = true
+        #expect(!replay.player.preventsDisplaySleepDuringVideoPlayback)
+
+        replay.isWindowOccluded = false
+        #expect(replay.player.preventsDisplaySleepDuringVideoPlayback)
+        replay.shutdown()
+    }
+}

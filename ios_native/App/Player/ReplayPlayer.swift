@@ -28,7 +28,12 @@ final class ReplayPlayer {
     private(set) var bufferedTime: TimeInterval = 0
     private(set) var videoSize: CGSize?
     private(set) var isPiPActive = false {
-        didSet { reconcileBackground() }
+        didSet {
+            reconcileBackground()
+            #if os(macOS)
+            syncDisplaySleepPrevention()
+            #endif
+        }
     }
     var onPiPRestore: (() -> Void)?
 
@@ -67,6 +72,10 @@ final class ReplayPlayer {
     #if os(macOS)
     private let floating = MacFloatingVideoController()
     private(set) var isInFloatingWindow = false
+    /// 主窗口被遮挡/最小化且未开小窗时允许显示器按系统策略息屏。
+    var isWindowOccluded = false {
+        didSet { syncDisplaySleepPrevention() }
+    }
     #else
     private let composite = PiPCompositeSource()
     private let preference = PiPDanmakuPreference()
@@ -89,6 +98,7 @@ final class ReplayPlayer {
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
         player.automaticallyWaitsToMinimizeStalling = true
+        player.preventsDisplaySleepDuringVideoPlayback = true
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 4), queue: .main
         ) { [weak self] time in
@@ -388,6 +398,12 @@ final class ReplayPlayer {
         if !interrupted { PlaybackAudioSession.shared.acquire(audioSessionOwner) }
         #endif
     }
+
+    #if os(macOS)
+    private func syncDisplaySleepPrevention() {
+        player.preventsDisplaySleepDuringVideoPlayback = !isWindowOccluded || isPiPActive
+    }
+    #endif
 
     /// iOS 进入后台时，带视频图层的 AVPlayer 会被系统暂停。
     /// 允许后台播放时先把图层摘掉，回到前台再挂回去。
