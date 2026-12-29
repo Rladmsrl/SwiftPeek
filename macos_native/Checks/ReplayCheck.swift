@@ -96,10 +96,51 @@ struct ReplayCheck {
         heat.start(duration: 0) { _ in DouyuReplayDanmakuBatch(items: [], nextStart: nil) }
         precondition(heat.bins.isEmpty && !heat.isComplete, "Switching to zero-duration replay left previous heat curve")
         print("PASS: heat curve normalizes, smooths, and resets cleanly on new replay")
-        try await playerLifecycleCheck()
+        for index in 0..<10_000 { _ = progress.fraction(for: String(index)) }
+        precondition(progress.entries.isEmpty)
+        precondition(ReplayListStore(roomID: "fixture").needsInitialRefresh)
+        try await checkCancellation()
+        try await playerLifecycleCheck(progress: progress)
     }
 
-    @MainActor static func playerLifecycleCheck() async throws {
+    actor Windows {
+        var active = 0
+        var starts = 0
+        func load(_ start: Int) async throws -> DouyuReplayDanmakuBatch {
+            starts += 1
+            active += 1
+            defer { active -= 1 }
+            try await Task.sleep(for: start == 0 ? .milliseconds(200) : .seconds(10))
+            return DouyuReplayDanmakuBatch(items: [], nextStart: nil)
+        }
+    }
+
+    @MainActor static func checkCancellation() async throws {
+        let windows = Windows()
+        let cache = ReplayDanmakuCache { try await windows.load($0) }
+        let feed = ReplayDanmakuFeed { try await cache.batch(from: $0) }
+        let shared = Task { try await cache.batch(from: 0) }
+        feed.reset(at: 0)
+        try await Task.sleep(for: .milliseconds(40))
+        feed.stop()
+        _ = try await shared.value
+        let count = await windows.starts
+        precondition(count == 1, "Stopping the feed should preserve the heat consumer")
+        for i in 1...12 {
+            feed.reset(at: Double(100 * i))
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        feed.stop()
+        for _ in 0..<100 {
+            if await windows.active == 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let active = await windows.active
+        precondition(active == 0 && !feed.isLoading)
+        print("PASS: shared danmaku requests survive one cancellation and stop on the last consumer")
+    }
+
+    @MainActor static func playerLifecycleCheck(progress: ReplayProgressStore) async throws {
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".local/replay-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -166,6 +207,22 @@ struct ReplayCheck {
         try await Task.sleep(for: .milliseconds(50))
         precondition(released == nil, "An unclosed replay player must be released, not kept alive by observers")
         NotificationCenter.default.post(name: AVPlayerItem.didPlayToEndTimeNotification, object: orphanItem)
+
+        let switching = ReplaySession(progress: progress)
+        switching.configure(settings: AppSettings())
+        switching.player.load(url: long, at: 6, autoplay: false)
+        try await ready(switching.player)
+        // Invalid ID fails local validation, without network access.
+        progress.record(hashID: "!", position: 75, duration: 200)
+        switching.open(hashID: "!")
+        precondition(switching.player.player.currentItem == nil && switching.player.duration == 0)
+        try await Task.sleep(for: .milliseconds(40))
+        switching.player.togglePlay()
+        precondition(switching.player.state == .idle && switching.player.displayTime == 0)
+        switching.retry()
+        switching.close()
+        precondition(progress.resumePosition(for: "!") == 75 && progress.entries["!"]?.duration == 200)
+        print("PASS: failed episode switch, gestures, retry and close cannot play or persist the old item")
 
         let session = ReplaySession()
         session.close()

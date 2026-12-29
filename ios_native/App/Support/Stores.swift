@@ -35,6 +35,7 @@ final class RoomStatusConfirmations {
     static let concurrency = 4
 
     private var boxes: [String: RoomStatusBox] = [:]
+    private var lastPrune: Date?
     /// 每个房间最多一个进行中的确认，所有卡片共同等待它。
     /// 原先用集合占位：滑走的卡片取消后仍占着房间号，滑回来的新卡片直接返回，
     /// 而旧请求拿到名额时已取消、什么也不查，这张卡就一直停在待确认、看起来像在直播。
@@ -75,7 +76,6 @@ final class RoomStatusConfirmations {
         let entry = box(for: roomID)
         if entry.status != status { entry.status = status }
         entry.confirmedAt = stamp
-        pruneIfNeeded(keeping: roomID, at: stamp)
         if status == .offline || status == .looping {
             notifyUnavailable(roomID)
         }
@@ -88,7 +88,11 @@ final class RoomStatusConfirmations {
     }
 
     private func pruneIfNeeded(keeping id: String, at stamp: Date) {
+        // A follow refresh can publish thousands of confirmations in one pass.
+        // Expiry is measured in minutes, so sweep at most once per minute.
         guard boxes.count > 256 else { return }
+        if let lastPrune, (0..<60).contains(stamp.timeIntervalSince(lastPrune)) { return }
+        lastPrune = stamp
         boxes = boxes.filter { key, box in
             key == id || inFlight[key] != nil || stamp.timeIntervalSince(box.lastAccessedAt) < Self.lifetime * 5
         }
@@ -100,6 +104,7 @@ final class RoomStatusConfirmations {
             existing.lastAccessedAt = stamp
             return existing
         }
+        pruneIfNeeded(keeping: id, at: stamp)
         let created = RoomStatusBox(accessedAt: stamp)
         boxes[id] = created
         return created
@@ -170,7 +175,6 @@ final class RoomStatusConfirmations {
         let entry = box(for: id)
         if entry.status != status { entry.status = status }
         entry.confirmedAt = stamp
-        pruneIfNeeded(keeping: id, at: stamp)
         if status == .offline || status == .looping {
             notifyUnavailable(id)
         }
@@ -300,8 +304,7 @@ final class RecommendStore {
                 filtered = await filterLiveRooms(result.items)
                 guard generation == loadGeneration else { return }
             }
-            var seen = Set<String>()
-            rooms = filtered.filter { seen.insert($0.roomID).inserted }
+            rooms = filtered.deduplicatedByID()
             page = currentPage
             hasMore = result.hasMore
             loadedAt = Date()
@@ -323,7 +326,13 @@ final class RecommendStore {
         guard hasMore, !isLoadingMore, phase == .loaded else { return }
         // 距末尾 6 个卡片时预取
         guard let index = rooms.firstIndex(of: item), index >= rooms.count - 6 else { return }
+        await loadNextPage()
+    }
 
+    var canLoadMore: Bool { phase == .loaded && hasMore }
+
+    func loadNextPage() async {
+        guard canLoadMore, !isLoadingMore else { return }
         isLoadingMore = true
         let generation = loadGeneration
         let startPage = page + 1
@@ -347,8 +356,7 @@ final class RecommendStore {
                     self.page = targetPage
                     self.hasMore = result.hasMore
                     // 斗鱼分页偶发重复，按 roomID 去重
-                    let existing = Set(self.rooms.map(\.roomID))
-                    let fresh = filtered.filter { !existing.contains($0.roomID) }
+                    let fresh = filtered.deduplicatedByID(excluding: self.rooms)
                     if !fresh.isEmpty {
                         self.rooms.append(contentsOf: fresh)
                         return
@@ -432,7 +440,7 @@ final class CategoryRoomsStore {
         do {
             let result = try await fetch(category, 1)
             guard generation == loadGeneration else { return }
-            rooms = result.items
+            rooms = result.items.deduplicatedByID()
             page = 1
             hasMore = result.hasMore
             loadedAt = Date()
@@ -453,6 +461,13 @@ final class CategoryRoomsStore {
     func loadMoreIfNeeded(currentItem item: LiveRoomItem) async {
         guard hasMore, !isLoadingMore, phase == .loaded else { return }
         guard let index = rooms.firstIndex(of: item), index >= rooms.count - 6 else { return }
+        await loadNextPage()
+    }
+
+    var canLoadMore: Bool { phase == .loaded && hasMore }
+
+    func loadNextPage() async {
+        guard canLoadMore, !isLoadingMore else { return }
         isLoadingMore = true
         let generation = loadGeneration
         let nextPage = page + 1
@@ -468,8 +483,7 @@ final class CategoryRoomsStore {
                 let result = try await self.fetch(self.category, nextPage)
                 guard generation == self.loadGeneration, !Task.isCancelled else { return }
                 self.page = nextPage
-                let existing = Set(self.rooms.map(\.roomID))
-                self.rooms.append(contentsOf: result.items.filter { !existing.contains($0.roomID) })
+                self.rooms.append(contentsOf: result.items.deduplicatedByID(excluding: self.rooms))
                 self.hasMore = result.hasMore
             } catch {
                 // 瞬时错误或取消不锁死 hasMore，继续滚动时可自动重试
@@ -537,12 +551,12 @@ final class SearchStore {
                 case .rooms:
                     let result = try await Sites.douyu.searchRooms(trimmed, page: 1)
                     guard !Task.isCancelled, generation == self.searchGeneration else { return }
-                    self.rooms = result.items
+                    self.rooms = result.items.deduplicatedByID()
                     self.hasMore = result.hasMore
                 case .anchors:
                     let result = try await Sites.douyu.searchAnchors(trimmed, page: 1)
                     guard !Task.isCancelled, generation == self.searchGeneration else { return }
-                    self.anchors = result.items
+                    self.anchors = result.items.deduplicatedByID()
                     self.hasMore = result.hasMore
                 }
                 self.phase = .loaded
@@ -558,16 +572,20 @@ final class SearchStore {
     func loadMoreIfNeeded(currentRoom item: LiveRoomItem) async {
         guard scope == .rooms, hasMore, !isLoadingMore, phase == .loaded, !activeKeyword.isEmpty else { return }
         guard let index = rooms.firstIndex(of: item), index >= rooms.count - 6 else { return }
-        await loadMore(for: .rooms)
+        await loadNextPage()
     }
 
     func loadMoreIfNeeded(currentAnchor item: LiveAnchorItem) async {
         guard scope == .anchors, hasMore, !isLoadingMore, phase == .loaded, !activeKeyword.isEmpty else { return }
         guard let index = anchors.firstIndex(of: item), index >= anchors.count - 6 else { return }
-        await loadMore(for: .anchors)
+        await loadNextPage()
     }
 
-    private func loadMore(for currentScope: Scope) async {
+    var canLoadMore: Bool { phase == .loaded && hasMore && !activeKeyword.isEmpty }
+
+    func loadNextPage() async {
+        guard canLoadMore, !isLoadingMore else { return }
+        let currentScope = scope
         isLoadingMore = true
         let generation = searchGeneration
         let nextPage = page + 1
@@ -586,15 +604,13 @@ final class SearchStore {
                     let result = try await Sites.douyu.searchRooms(query, page: nextPage)
                     guard generation == self.searchGeneration, !Task.isCancelled else { return }
                     self.page = nextPage
-                    let existing = Set(self.rooms.map(\.roomID))
-                    self.rooms.append(contentsOf: result.items.filter { !existing.contains($0.roomID) })
+                    self.rooms.append(contentsOf: result.items.deduplicatedByID(excluding: self.rooms))
                     self.hasMore = result.hasMore
                 case .anchors:
                     let result = try await Sites.douyu.searchAnchors(query, page: nextPage)
                     guard generation == self.searchGeneration, !Task.isCancelled else { return }
                     self.page = nextPage
-                    let existing = Set(self.anchors.map(\.roomID))
-                    self.anchors.append(contentsOf: result.items.filter { !existing.contains($0.roomID) })
+                    self.anchors.append(contentsOf: result.items.deduplicatedByID(excluding: self.anchors))
                     self.hasMore = result.hasMore
                 }
             } catch {
@@ -633,11 +649,12 @@ final class RoomStore {
     struct Selection {
         let qualityName: String?
         let lineID: String?
+        let smartLineEnabled: Bool
     }
 
     var playbackSelection: Selection {
         Selection(qualityName: qualities.indices.contains(selectedQualityIndex) ? qualities[selectedQualityIndex].quality : nil,
-                  lineID: playURL?.lineID(at: currentLineIndex))
+                  lineID: playURL?.lineID(at: currentLineIndex), smartLineEnabled: smartLineEnabled)
     }
 
     func cancelPendingStreamRequest() { streamRequestGeneration += 1 }
@@ -655,6 +672,23 @@ final class RoomStore {
     var remembersQuality = true
     var playURL: LivePlayURL?
     var currentLineIndex = 0
+    var smartLineEnabled = true
+
+    // 首次取流的宽限期只限制起播等待。迟到的 CDN 仍有资格参加下一轮评测。
+    private var lineSelection: LiveLineSelection? {
+        guard let playURL, lineCount == playURL.lineIDs.count,
+              let current = playURL.lineID(at: currentLineIndex),
+              !playURL.lineIDs.contains(""), Set(playURL.lineIDs).count == lineCount else { return nil }
+        var ids = playURL.lineIDs
+        if qualities.indices.contains(selectedQualityIndex),
+           let payload = qualities[selectedQualityIndex].payload as? DouyuQualityPayload {
+            for id in payload.cdns where !id.isEmpty && !ids.contains(id) { ids.append(id) }
+        }
+        return ids.count > 1 ? LiveLineSelection(ids: ids, current: current) : nil
+    }
+
+    var supportsSmartLines: Bool { lineSelection != nil }
+    var smartLines: LiveLineSelection? { smartLineEnabled ? lineSelection : nil }
 
     var messages: [LiveMessage] = []
     var danmakuNotice: String?
@@ -757,6 +791,7 @@ final class RoomStore {
 
     func load(selection: Selection? = nil) async {
         guard !isLoading else { return }
+        if let selection { smartLineEnabled = selection.smartLineEnabled }
         isLoading = true
         streamRequestGeneration += 1
         let generation = streamRequestGeneration
@@ -773,8 +808,9 @@ final class RoomStore {
                 if roomID != loaded.roomID {
                     RoomStatusConfirmations.shared.record(roomID: roomID, status: authoritativeStatus)
                 }
-                if let settings, settings.historyEnabled {
-                    library?.recordHistory(detail: loaded, limit: settings.historyLimit)
+                if let settings, settings.historyEnabled, let library,
+                   !library.recordHistory(detail: loaded, limit: settings.historyLimit) {
+                    showTransientNotice("未能保存这次观看记录")
                 }
                 await startDanmaku(detail: loaded)
                 guard isCurrentRequest(generation) else { return }
@@ -863,6 +899,7 @@ final class RoomStore {
 
     func switchToNextLine() {
         guard lineCount > 1 else { return }
+        smartLineEnabled = false
         cancelPendingStreamRequest()
         lastStreamChangeWasReconnect = false
         currentLineIndex = (currentLineIndex + 1) % lineCount
@@ -924,16 +961,32 @@ final class RoomStore {
 
     /// Prepare without touching the active URL, selected line, or the UI. The
     /// player commits this only after the replacement has media ready to consume.
-    func prepareReplacementStream(rotateLine: Bool) async throws -> PreparedPlaybackStream {
+    func prepareReplacementStream(_ request: LiveStreamRequest) async throws -> PreparedPlaybackStream {
         guard let detail, qualities.indices.contains(selectedQualityIndex) else {
             throw LiveCoreError("直播间尚未就绪")
         }
         let quality = qualities[selectedQualityIndex]
         let previousLine = playbackSelection.lineID
         let current = playURL
-        // 续接只需要一条线路。只解析目标线路，弱网下少几次接口往返；其余线路沿用旧地址，
-        // 过期了也只会在手动切线时触发一次 403 续签。
-        let target = Self.replacementLine(in: current, previous: previousLine, rotate: rotateLine)
+        let generation = streamRequestGeneration
+        // 评测只签名一次。保留完整线路表，但只试本轮实际返回的备用地址。
+        let target: String?
+        switch request {
+        case .renew: target = previousLine
+        case .rotate(let preferred):
+            target = preferred ?? Self.nextLine(in: current, previous: previousLine)
+        case .probe(let ids):
+            guard let current, let lines = smartLines, !ids.isEmpty,
+                  ids.allSatisfy({ $0 != lines.current && lines.ids.contains($0) }) else { throw CancellationError() }
+            let fresh = try await site.probeURLs(detail: detail, quality: quality, lineIDs: ids)
+            guard isCurrentRequest(generation), smartLines == lines,
+                  fresh.urls.count == fresh.lineIDs.count, !fresh.lineIDs.contains(""),
+                  Set(fresh.lineIDs).count == fresh.urls.count else { throw CancellationError() }
+            let resolved = ids.filter { fresh.lineIDs.contains($0) }
+            guard !resolved.isEmpty else { throw CancellationError() }
+            return PreparedPlaybackStream(stream: current.merging(fresh), lineIndex: currentLineIndex,
+                                          qualityName: quality.quality, probeLineIDs: resolved)
+        }
         do {
             let fresh = try await site.playURL(detail: detail, quality: quality, lineIDs: target.map { [$0] } ?? [])
             try Task.checkCancellation()
@@ -944,9 +997,14 @@ final class RoomStore {
                 let merged = current.merging(fresh)
                 return PreparedPlaybackStream(stream: merged, lineIndex: merged.index(forLineID: target), qualityName: quality.quality)
             }
-            let matched = fresh.index(forLineID: previousLine)
-            let exists = previousLine.map { fresh.lineIDs.contains($0) } ?? false
-            let index = rotateLine && exists && fresh.urls.count > 1 ? (matched + 1) % fresh.urls.count : matched
+            let index: Int
+            if let target, let exact = fresh.lineIDs.firstIndex(of: target), fresh.urls.indices.contains(exact) {
+                index = exact
+            } else if case .rotate = request, let previousLine, fresh.lineIDs.contains(previousLine) {
+                index = (fresh.index(forLineID: previousLine) + 1) % fresh.urls.count
+            } else {
+                index = fresh.index(forLineID: previousLine)
+            }
             return PreparedPlaybackStream(stream: fresh, lineIndex: index, qualityName: quality.quality)
         } catch is CancellationError {
             throw CancellationError()
@@ -975,10 +1033,10 @@ final class RoomStore {
         return confirmed.isRecord ? "当前为轮播内容" : "主播已下播"
     }
 
-    /// 续接的目标线路：保持当前线路，或轮转到下一条。没有线路身份时返回 nil（解析全部线路）。
-    static func replacementLine(in current: LivePlayURL?, previous: String?, rotate: Bool) -> String? {
+    /// 智能选线关闭时沿用顺序轮转。没有线路身份时返回 nil（解析全部线路）。
+    private static func nextLine(in current: LivePlayURL?, previous: String?) -> String? {
         guard let previous else { return nil }
-        guard rotate, let current, current.lineIDs.count > 1,
+        guard let current, current.lineIDs.count > 1,
               let index = current.lineIDs.firstIndex(of: previous) else { return previous }
         return current.lineIDs[(index + 1) % current.lineIDs.count]
     }

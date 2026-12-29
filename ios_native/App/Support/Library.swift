@@ -149,15 +149,18 @@ final class LibraryStore {
         follows.contains { $0.roomID == roomID }
     }
 
-    func toggleFollow(detail: LiveRoomDetail) {
+    @discardableResult
+    func toggleFollow(detail: LiveRoomDetail) -> Bool {
         if isFollowed(detail.roomID) { unfollow(roomID: detail.roomID) } else { follow(detail: detail) }
     }
 
     /// 显式关注。界面上的按钮状态若来自别名房间号而过期，toggle 会做相反的事；
     /// 按用户看到的意图调用这两个方法则不会。已关注时什么也不做。
-    func follow(detail: LiveRoomDetail) {
-        guard !isFollowed(detail.roomID) else { return }
-        follows.insert(
+    @discardableResult
+    func follow(detail: LiveRoomDetail) -> Bool {
+        guard !isFollowed(detail.roomID) else { return true }
+        var updated = follows
+        updated.insert(
             FollowedRoom(
                 roomID: detail.roomID,
                 userName: detail.userName,
@@ -167,34 +170,40 @@ final class LibraryStore {
             ),
             at: 0
         )
+        guard save(updated, to: followsURL) else { return false }
+        follows = updated
         roomStatus[detail.roomID] = LiveRoomStatus(isLiving: detail.isLiving, isRecord: detail.isRecord)
-        save(follows, to: followsURL)
+        return true
     }
 
     /// 显式取消关注。未关注时什么也不做。
-    func unfollow(roomID: String) {
-        guard let index = follows.firstIndex(where: { $0.roomID == roomID }) else { return }
-        follows.remove(at: index)
-        roomStatus.removeValue(forKey: roomID)
-        statusAttemptedAt.removeValue(forKey: roomID)
-        save(follows, to: followsURL)
+    @discardableResult
+    func unfollow(roomID: String) -> Bool {
+        guard let index = follows.firstIndex(where: { $0.roomID == roomID }) else { return true }
+        return removeFollows(at: IndexSet(integer: index))
     }
 
-    func removeFollows(at offsets: IndexSet) {
+    @discardableResult
+    func removeFollows(at offsets: IndexSet) -> Bool {
+        var updated = follows
+        updated.remove(atOffsets: offsets)
+        guard save(updated, to: followsURL) else { return false }
         for index in offsets {
             let id = follows[index].roomID
             roomStatus.removeValue(forKey: id)
             statusAttemptedAt.removeValue(forKey: id)
         }
-        follows.remove(atOffsets: offsets)
-        save(follows, to: followsURL)
+        follows = updated
+        return true
     }
 
-    func clearFollows() {
+    @discardableResult
+    func clearFollows() -> Bool {
+        guard save([FollowedRoom](), to: followsURL) else { return false }
         follows.removeAll()
         roomStatus.removeAll()
         statusAttemptedAt.removeAll()
-        save(follows, to: followsURL)
+        return true
     }
 
     /// 刷新关注列表的开播状态。
@@ -259,14 +268,16 @@ final class LibraryStore {
         // 按请求时的房间号记录：别名房间返回的是真实房间号，按返回值记就对不上关注项。
         var status = roomStatus
         var updated = follows
+        let positions = Dictionary(updated.indices.map { (updated[$0].roomID, $0) }, uniquingKeysWith: min)
         for (id, brief, cancelled) in results {
+            // Removing and re-following the same room during the fetch creates a new entry.
+            guard let position = positions[id], updated[position].addedAt <= startedAt else { continue }
             if !cancelled { statusAttemptedAt[id] = startedAt }
             guard let brief else { continue }
             RoomStatusConfirmations.shared.record(roomID: id, status: brief.status)
             if brief.roomID != id {
                 RoomStatusConfirmations.shared.record(roomID: brief.roomID, status: brief.status)
             }
-            guard let position = updated.firstIndex(where: { $0.roomID == id }) else { continue }
             status[id] = brief.status
             if !brief.title.isEmpty { updated[position].title = brief.title }
             if !brief.userAvatar.isEmpty { updated[position].avatar = brief.userAvatar }
@@ -281,9 +292,8 @@ final class LibraryStore {
             return lhs.addedAt > rhs.addedAt
         }
         if status != roomStatus { roomStatus = status }
-        if updated != follows {
+        if updated != follows, save(updated, to: followsURL) {
             follows = updated
-            save(follows, to: followsURL)
         }
     }
 
@@ -366,13 +376,13 @@ final class LibraryStore {
         let added = document.additions(existingIDs: Set(follows.map(\.roomID)))
         let updates = historyLimit == nil ? [] : historyUpdates(from: document)
 
+        var nextFollows = follows
+        var nextHistory = history
         if !added.isEmpty {
             let importedAt = Date()
-            let merged = added.map {
+            nextFollows = added.map {
                 FollowedRoom(roomID: $0.roomID, userName: $0.userName, avatar: $0.avatar, title: $0.title, addedAt: importedAt)
             } + follows
-            try persist(merged, to: followsURL)
-            follows = merged
         }
         var keptHistory = 0
         if let historyLimit, !updates.isEmpty {
@@ -381,20 +391,49 @@ final class LibraryStore {
                 HistoryRecord(roomID: $0.roomID, userName: $0.userName, title: $0.title, cover: $0.cover, watchedAt: $0.watchedAt)
             }
             merged.sort { $0.watchedAt > $1.watchedAt }
-            if merged.count > historyLimit { merged.removeLast(merged.count - historyLimit) }
+            let limit = max(0, historyLimit)
+            if merged.count > limit { merged.removeLast(merged.count - limit) }
             keptHistory = merged.lazy.filter { updatedIDs.contains($0.roomID) }.count
-            try persist(merged, to: historyURL)
-            history = merged
+            nextHistory = merged
         }
+
+        // A combined import must not publish its first half if the second file fails.
+        // Preserve the original bytes, including any tolerated legacy fields.
+        let writeHistory = nextHistory != history
+        let writeFollows = !added.isEmpty
+        let needsBackup = writeHistory && writeFollows && FileManager.default.fileExists(atPath: followsURL.path)
+        let original = needsBackup ? try Data(contentsOf: followsURL) : nil
+        if writeFollows { try persist(nextFollows, to: followsURL) }
+        if writeHistory {
+            do {
+                try persist(nextHistory, to: historyURL)
+            } catch {
+                if writeFollows {
+                    do {
+                        if let original { try original.write(to: followsURL, options: .atomic) }
+                        else { try FileManager.default.removeItem(at: followsURL) }
+                    } catch {
+                        // If even rollback failed, surface the partial result. The preview
+                        // recomputes additions from this list and can retry history alone.
+                        follows = nextFollows
+                        throw LiveCoreError("已合并关注，观看历史未保存。请重试合并剩余历史。")
+                    }
+                }
+                throw error
+            }
+            history = nextHistory
+        }
+        if writeFollows { follows = nextFollows }
         return (added.count, keptHistory)
     }
 
     // MARK: 历史
 
     /// 记录一次观看。同一房间只保留最近一条，并按上限裁剪。
-    func recordHistory(detail: LiveRoomDetail, limit: Int) {
-        history.removeAll { $0.roomID == detail.roomID }
-        history.insert(
+    @discardableResult
+    func recordHistory(detail: LiveRoomDetail, limit: Int) -> Bool {
+        var updated = history.filter { $0.roomID != detail.roomID }
+        updated.insert(
             HistoryRecord(
                 roomID: detail.roomID,
                 userName: detail.userName,
@@ -404,15 +443,19 @@ final class LibraryStore {
             ),
             at: 0
         )
-        if history.count > limit {
-            history.removeLast(history.count - limit)
-        }
-        save(history, to: historyURL)
+        return saveHistory(Array(updated.prefix(max(0, limit))))
     }
 
-    func removeHistory(at offsets: IndexSet) {
-        history.remove(atOffsets: offsets)
-        save(history, to: historyURL)
+    func removeHistory(at offsets: IndexSet) -> Bool {
+        var updated = history
+        updated.remove(atOffsets: offsets)
+        return saveHistory(updated)
+    }
+
+    private func saveHistory(_ updated: [HistoryRecord]) -> Bool {
+        guard save(updated, to: historyURL) else { return false }
+        history = updated
+        return true
     }
 
     func clearHistory() throws {
@@ -422,10 +465,9 @@ final class LibraryStore {
     }
 
     /// 设置中调小上限时立即生效
-    func trimHistory(to limit: Int) {
-        guard history.count > limit else { return }
-        history.removeLast(history.count - limit)
-        save(history, to: historyURL)
+    func trimHistory(to limit: Int) -> Bool {
+        guard history.count > limit else { return true }
+        return saveHistory(Array(history.prefix(max(0, limit))))
     }
 
     // MARK: 读写
@@ -465,7 +507,12 @@ final class LibraryStore {
         try JSONEncoder().encode(value).write(to: url, options: .atomic)
     }
 
-    private func save<T: Encodable>(_ value: T, to url: URL) {
-        try? persist(value, to: url)
+    private func save<T: Encodable>(_ value: T, to url: URL) -> Bool {
+        do {
+            try persist(value, to: url)
+            return true
+        } catch {
+            return false
+        }
     }
 }

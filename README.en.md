@@ -29,14 +29,14 @@ The project is still evolving. Feedback from actual playback, background transit
 
 ## Downloads and privacy
 
-The latest iOS release is **[0.8.10 (24)](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.10-ios)**; the latest macOS release is **[0.8.9 (23)](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.9-macos)**. iOS 0.8.10 includes all 0.8.9 performance and stability improvements, fixes the 0.8.9 iOS launch crash, and fixes iPhone Duo inner-display physical rotation getting stuck after outer-screen fullscreen (#1). Release notes (Chinese): [iOS 0.8.10](docs/release-notes/0.8.10-ios.md) · [macOS 0.8.9](docs/release-notes/0.8.9-macos.md).
+Both platforms are on **0.8.16 (build 30)**. Smart CDN selection is on by default and pauses checks when playback is under pressure. This release also fixes replay progress, pagination and follow imports. Read the release notes in Chinese for [iOS](docs/release-notes/0.8.16-ios.md) and [macOS](docs/release-notes/0.8.16-macos.md).
 
 | Platform | Download | Requirements and installation |
 | --- | --- | --- |
-| macOS | [Universal ZIP](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.9-macos/SwiftPeek-0.8.9-macOS-universal.zip) | macOS 26+; arm64 and x86_64; extract and move the app to Applications |
-| iPhone / iPad | [Unsigned IPA](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SwiftPeek-0.8.10-iOS-unsigned.ipa) | iOS / iPadOS 26+, arm64; sign with your own identity before sideloading; cannot be installed directly |
+| macOS | [Universal ZIP](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-macos/SwiftPeek-0.8.16-macOS-universal.zip) | macOS 26+; arm64 and x86_64; extract and move the app to Applications |
+| iPhone / iPad | [Unsigned IPA](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SwiftPeek-0.8.16-iOS-unsigned.ipa) | iOS / iPadOS 26+, arm64; sign with your own identity before sideloading; cannot be installed directly |
 
-iOS: [Matching source](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SwiftPeek-0.8.10-source.zip) · [SHA-256 checksums](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SHA256SUMS.txt). For macOS source and checksums, see the [0.8.9 macOS release](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.9-macos).
+iOS: [Matching source](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SwiftPeek-0.8.16-source.zip) · [SHA-256 checksums](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SHA256SUMS.txt). For macOS source and checksums, see the [0.8.16 macOS release](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.16-macos).
 
 The Mac app is ad-hoc signed and has not been notarized with Developer ID. Gatekeeper may block the first launch; after checking the source and checksum, follow the system prompts in System Settings → Privacy & Security to allow this app. The Intel slice is cross-compiled; it has not been tested on Intel hardware or a Mac running macOS 26.
 
@@ -62,6 +62,10 @@ See [Duo compatibility and validation](docs/iphone-duo.md) and [PiP danmaku perf
 ### Watch live · Video and chat together
 
 Switch quality and CDN while watching, with scrolling chat and a synchronized chat list. Mac uses a separate playback window; iPhone supports landscape viewing and touch gestures. Open a creator's past broadcasts directly from the replay button in their live room.
+
+Smart CDN selection (智能选线) is on by default for streams with multiple CDNs. When playback has enough buffered, the player briefly samples each alternative in turn and compares video delivery speed and gaps with the playing stream over the same interval. It switches only if the winner still has a clear advantage on a second check and enough media to take over. A broken connection triggers immediate recovery.
+
+Checks use extra data. Only one runs at a time across windows and multi-watch rooms. They pause when the buffer runs low or Low Data Mode or Low Power Mode is on. Choosing a CDN manually turns off smart selection for that room. Turn it back on in the Mac player's More menu or the iPhone / iPad quality menu.
 
 <table>
   <tr><th>macOS · Separate stream window</th><th>iOS · Video and live chat</th></tr>

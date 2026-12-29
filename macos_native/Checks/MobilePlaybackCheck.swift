@@ -19,6 +19,8 @@ private actor FakeSite: LiveSite {
     var urlCalls = 0
     var hold = false
     var honorLineSubset = false
+    var declaredLines: [String] = []
+    func declare(_ ids: [String]) { declaredLines = ids }
     var requestedLines: [[String]] = []
     var pending: [CheckedContinuation<LivePlayURL, Error>] = []
     func configure(fail: Bool = false, lines: [String] = ["a", "b"], statuses: [Bool?] = [true], hold: Bool = false) {
@@ -42,7 +44,7 @@ private actor FakeSite: LiveSite {
         return LiveRoomBrief(roomID: roomID, title: "", cover: "", userName: "", userAvatar: "", online: 0, isLiving: state, isRecord: false)
     }
     func playQualities(detail: LiveRoomDetail) async throws -> [LivePlayQuality] {
-        ["高", "中", "低"].enumerated().map { LivePlayQuality(quality: $0.element, payload: FakePayload(), sort: $0.offset) }
+        ["高", "中", "低"].enumerated().map { LivePlayQuality(quality: $0.element, payload: DouyuQualityPayload(rate: $0.offset, cdns: declaredLines), sort: $0.offset) }
     }
     func playURL(detail: LiveRoomDetail, quality: LivePlayQuality) async throws -> LivePlayURL {
         urlCalls += 1
@@ -72,7 +74,8 @@ private final class FakeMobilePlayer: MobilePlaybackEngine {
     var isActive = false
     var isMuted = false
     var volume = 1.0
-    var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)?
+    var onPrepareStream: (@MainActor (LiveStreamRequest) async throws -> PreparedPlaybackStream)?
+    var onSmartLines: (@MainActor () -> LiveLineSelection?)?
     var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)?
     var onSustainedUnderrun: (@MainActor () -> Void)?
     var diagnosticFields: [String: String] { ["fixture": "mobile"] }
@@ -106,7 +109,7 @@ struct MobilePlaybackCheck {
         let commit = player.onCommitStream!
         let prior = session.store.currentStreamURL
         await site.configure(lines: ["fresh-b", "fresh-a"])
-        let candidate = try await prepare(false)
+        let candidate = try await prepare(.renew)
         precondition(session.store.currentStreamURL == prior && player.starts == 1)
         commit(candidate)
         precondition(session.store.currentStreamURL == candidate.url && player.starts == 1 && player.stops == 0)
@@ -166,7 +169,7 @@ struct MobilePlaybackCheck {
         session.close()
         commit(candidate)
         precondition(session.store.currentStreamURL == beforeClose && player.onPrepareStream == nil && player.onCommitStream == nil && !player.isActive)
-        do { _ = try await prepare(false); fatalError("Closed session allowed preparation") }
+        do { _ = try await prepare(.renew); fatalError("Closed session allowed preparation") }
         catch is CancellationError {}
         print("PASS: room exit detaches callbacks and rejects stale prepare/commit")
 
@@ -187,6 +190,7 @@ struct MobilePlaybackCheck {
         print("PASS: backgrounding an autoplay-off room does not strand its metadata load")
         try await checkMultiWatch()
         try await checkMultiWatchDanmaku()
+        try await checkSmartSelection()
         try await checkWeakNetwork()
         try await checkForegroundAndReopen()
         try await checkMultiWatchDowngradeFloor()
@@ -254,6 +258,91 @@ struct MobilePlaybackCheck {
         print("PASS: follows separate live, looping and offline anchors")
     }
 
+    @MainActor private static func checkLateLines() async throws {
+        let site = FakeSite()
+        await site.declare(["a", "b", "c", "", "c"])
+        await site.configure(lines: ["b"])
+        let player = FakeMobilePlayer()
+        let session = MobileRoomPlaybackSession(roomID: "late", player: player, site: site)
+        session.activate(autoPlay: true)
+        await session.waitUntilLoaded()
+        defer { session.close() }
+        precondition(session.store.lineCount == 1 && session.store.supportsSmartLines)
+        let lines = player.onSmartLines?()
+        precondition(lines?.ids == ["b", "a", "c"] && lines?.current == "b")
+        await site.configure(lines: ["a", "b", "c"])
+        await site.setHonorLineSubset(true)
+        let batch = try await player.onPrepareStream!(.probe(["a", "c"]))
+        precondition(batch.candidate("a") != nil && session.store.playbackSelection.lineID == "b")
+        player.onCommitStream!(batch.candidate("c")!)
+        precondition(session.store.lineCount == 3 && session.store.playbackSelection.lineID == "c")
+        player.abortReconnect(reason: "test")
+        session.retryOnNextLine()
+        await session.waitUntilLoaded()
+        precondition(player.starts == 2 && player.isActive && !session.store.smartLineEnabled)
+        precondition(session.store.playbackSelection.lineID == "b")
+        session.stopPlayback()
+        session.switchLine()
+        precondition(!player.isActive && player.starts == 2)
+        print("PASS: initial partial resolution retains all candidates, failed-page retry plays and paused menu stays paused")
+    }
+
+    @MainActor private static func checkSmartSelection() async throws {
+        try await checkLateLines()
+        let site = FakeSite()
+        await site.configure(lines: ["a", "b", "c"])
+        let player = FakeMobilePlayer()
+        let session = MobileRoomPlaybackSession(roomID: "smart", player: player, site: site)
+        session.activate(autoPlay: true)
+        await session.waitUntilLoaded()
+        let store = session.store
+        let prepare = player.onPrepareStream!
+        let commit = player.onCommitStream!
+        precondition(player.onSmartLines?()?.current == "a")
+        await site.setHonorLineSubset(true)
+        let third = try await prepare(.rotate(target: "c"))
+        commit(third)
+        precondition(store.currentLineIndex == 2 && store.lineCount == 3)
+        let round = try await prepare(.probe(["a", "b"]))
+        let requests = await site.requestedLines
+        precondition(requests == [["c"], ["a", "b"]] && store.currentLineIndex == 2)
+        precondition(round.candidate("c") == nil && round.candidate("b")?.lineIndex == 1)
+        commit(round.candidate("a")!)
+        precondition(store.currentLineIndex == 0 && player.starts == 1 && player.stops == 0)
+        await site.setHonorLineSubset(false)
+        await site.configure(lines: ["c", "a", "b"])
+        let reordered = try await prepare(.probe(["b", "c"]))
+        precondition(reordered.candidate("b")?.url == reordered.stream.urls[1] && store.currentLineIndex == 0)
+        await site.configure(lines: ["a", "c"])
+        let partial = try await prepare(.probe(["b", "c"]))
+        precondition(partial.candidate("b") == nil && partial.candidate("c")?.lineIndex == 2)
+        do { _ = try await prepare(.probe(["b"])); fatalError("Fallback accepted as the probed line") }
+        catch is CancellationError {}
+        await site.configure(fail: true, statuses: [false, false])
+        do { _ = try await prepare(.probe(["b"])); fatalError("Failed probe accepted") }
+        catch is LiveCoreError {}
+        let statusChecks = await site.briefCalls
+        precondition(statusChecks == 0 && store.offlineNotice == nil && store.currentLineIndex == 0)
+
+        await site.configure(hold: true)
+        let pending = Task { try await prepare(.probe(["b", "c"])) }
+        try await waitForPending(site)
+        session.switchLine()
+        await site.finishPending(at: 0, line: "c")
+        do { _ = try await pending.value; fatalError("Stale probe survived manual selection") }
+        catch is CancellationError {}
+        precondition(player.onSmartLines?() == nil && store.currentLineIndex == 1)
+        store.smartLineEnabled = true
+        precondition(player.onSmartLines?()?.current == "b")
+        store.playURL = LivePlayURL(urls: ["1", "2"], lineIDs: ["same", "same"])
+        precondition(store.smartLines == nil)
+        store.playURL = LivePlayURL(urls: ["1"], lineIDs: ["a"])
+        precondition(store.smartLines == nil)
+        session.close()
+        precondition(player.onSmartLines == nil)
+        print("PASS: targeted smart failover and return, missing/stale probes, manual override, no spurious offline state")
+    }
+
     @MainActor private static func checkWeakNetwork() async throws {
         let settings = AppSettings()
         let saved = settings.data
@@ -276,11 +365,11 @@ struct MobilePlaybackCheck {
         await site.setHonorLineSubset(true)
         let current = session.store.playbackSelection.lineID
         precondition(current == "a")
-        let rotated = try await player.onPrepareStream!(true)
+        let rotated = try await player.onPrepareStream!(.rotate(target: nil))
         let requested = await site.requestedLines
         precondition(requested == [["b"]], "Rotation resolved more than the target line")
         precondition(rotated.stream.lineIDs == ["a", "b"] && rotated.stream.lineID(at: rotated.lineIndex) == "b")
-        let kept = try await player.onPrepareStream!(false)
+        let kept = try await player.onPrepareStream!(.renew)
         precondition(kept.stream.lineID(at: kept.lineIndex) == "a" && kept.stream.urls.count == 2)
         print("PASS: background renewal resolves one CDN line and merges it into the line list")
 
@@ -466,7 +555,8 @@ struct MobilePlaybackCheck {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = LibraryStore(storageDirectory: directory)
-        let multi = MultiWatchSession(makePlayer: { FakeMobilePlayer() }, site: FakeSite())
+        let site = FakeSite()
+        let multi = MultiWatchSession(makePlayer: { FakeMobilePlayer() }, site: site)
         multi.configure(settings: settings, library: library)
         precondition(multi.add(id: "solo", title: "solo"))
         multi.start()
@@ -476,6 +566,21 @@ struct MobilePlaybackCheck {
             try await Task.sleep(for: .milliseconds(10))
         }
         precondition(room.playback.store.selectedQualityIndex == 1, "Single multi-watch room should start at medium")
+        await site.configure(fail: true)
+        precondition(room.playback.player.onSmartLines?() != nil)
+        multi.setConstrained(true)
+        precondition(room.playback.player.onSmartLines?() == nil)
+        for _ in 0..<2 {
+            try await Task.sleep(for: .milliseconds(1100))
+            await room.playback.waitUntilLoaded()
+            multi.refreshAutomaticQuality()
+        }
+        let calls = await site.urlCalls
+        precondition(calls == 1 && room.playback.store.selectedQualityIndex == 1)
+        print("PASS: a failed automatic quality transition cannot retrigger itself via isWorking")
+        multi.setConstrained(false)
+        precondition(room.playback.player.onSmartLines?() != nil)
+        await site.configure()
         room.playback.player.onSustainedUnderrun!()
         await room.playback.waitUntilLoaded()
         precondition(room.playback.store.selectedQualityIndex == 2 && room.playback.weakNetworkQualityFloor == 2)

@@ -27,14 +27,14 @@ SwiftPeek 是一个开源的斗鱼第三方客户端，使用 Swift / SwiftUI �
 
 ## 下载与隐私
 
-iOS 最新版本为 **[0.8.10 (24)](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.10-ios)**；macOS 最新版本为 **[0.8.9 (23)](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.9-macos)**。iOS 0.8.10 包含 0.8.9 全部性能优化，并修复 iOS 0.8.9 启动崩溃与 iPhone Duo 外屏全屏后展开内屏无法物理旋转的问题（#1）。更新说明：[iOS 0.8.10](docs/release-notes/0.8.10-ios.md) · [macOS 0.8.9](docs/release-notes/0.8.9-macos.md)。
+iOS 和 macOS 最新版本均为 **0.8.16（构建 30）**。多线路直播间默认开启智能选线，弱网时优先保障播放。本版也修复了录像进度、列表翻页和关注导入问题。查看 [iOS 更新说明](docs/release-notes/0.8.16-ios.md) 和 [macOS 更新说明](docs/release-notes/0.8.16-macos.md)。
 
 | 平台 | 下载 | 系统与安装要求 |
 | --- | --- | --- |
-| macOS | [Universal ZIP](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.9-macos/SwiftPeek-0.8.9-macOS-universal.zip) | macOS 26+；包含 arm64 与 x86_64，解压后将 App 拖入“应用程序” |
-| iPhone / iPad | [无签名 IPA](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SwiftPeek-0.8.10-iOS-unsigned.ipa) | iOS / iPadOS 26+、arm64；需要使用自己的签名身份重签后侧载，不能直接安装 |
+| macOS | [Universal ZIP](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-macos/SwiftPeek-0.8.16-macOS-universal.zip) | macOS 26+；包含 arm64 与 x86_64，解压后将 App 拖入“应用程序” |
+| iPhone / iPad | [无签名 IPA](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SwiftPeek-0.8.16-iOS-unsigned.ipa) | iOS / iPadOS 26+、arm64；需要使用自己的签名身份重签后侧载，不能直接安装 |
 
-iOS：[对应源码](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SwiftPeek-0.8.10-source.zip) · [SHA-256 校验文件](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.10-ios/SHA256SUMS.txt)。macOS 对应源码和校验文件见 [0.8.9 macOS 发布页](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.9-macos)。
+iOS：[对应源码](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SwiftPeek-0.8.16-source.zip) · [SHA-256 校验文件](https://github.com/Rladmsrl/SwiftPeek/releases/download/v0.8.16-ios/SHA256SUMS.txt)。macOS 对应源码和校验文件见 [0.8.16 macOS 发布页](https://github.com/Rladmsrl/SwiftPeek/releases/tag/v0.8.16-macos)。
 
 macOS 包采用 ad-hoc 签名，未做 Developer ID 公证，首次打开可能被 Gatekeeper 阻止。核对来源和校验值后，可按系统提示在“系统设置 → 隐私与安全性”允许该应用。Intel 版本已交叉编译，尚无 Intel 或 macOS 26 真机验证。
 
@@ -60,6 +60,10 @@ SwiftPeek 已适配 iPhone Duo，让斗鱼直播、录像回放和弹幕随折�
 ### 看直播 · 画面与弹幕，一起看
 
 清晰度与线路随时切换，滚动弹幕和弹幕列表同步呈现。Mac 使用独立播放窗口，iPhone 支持横屏与触控手势；直播间里的“录像”按钮可直接打开主播的往期内容。
+
+多线路直播间默认开启“智能选线”。播放器会在缓冲充足时逐条短测其他可用线路，对比同一时段内的视频到达速度和停顿时长。表现最好的线路复测后仍有明显优势、且缓冲足够时才切换。表现接近时继续使用当前线路。断流时优先恢复播放。
+
+短测会额外使用流量，多窗口和多画面共享一个测速名额。缓冲不足、低数据模式或低电量模式下暂停主动测速。手动切线会关闭当前房间的智能选线，可在 Mac 播放器的更多菜单或 iPhone / iPad 的清晰度菜单重新开启。
 
 <table>
   <tr><th>macOS · 独立直播窗口</th><th>iOS · 直播与实时弹幕</th></tr>

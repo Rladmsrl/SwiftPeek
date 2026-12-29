@@ -9,7 +9,8 @@ protocol MobilePlaybackEngine: AnyObject {
     var isActive: Bool { get }
     var volume: Double { get set }
     var isMuted: Bool { get set }
-    var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)? { get set }
+    var onPrepareStream: (@MainActor (LiveStreamRequest) async throws -> PreparedPlaybackStream)? { get set }
+    var onSmartLines: (@MainActor () -> LiveLineSelection?)? { get set }
     var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)? { get set }
     var onSustainedUnderrun: (@MainActor () -> Void)? { get set }
     var onAudioRouteLost: (@MainActor () -> Void)? { get set }
@@ -61,6 +62,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
     private(set) var weakNetworkQualityFloor: Int?
     @ObservationIgnored private var interruptionToken: UUID?
     private var managedByMultiWatch: Bool
+    @ObservationIgnored var lineProbesSuspended = false
     private var telemetry: Task<Void, Never>?
     private var settings: AppSettings?
     private var library: LibraryStore?
@@ -99,6 +101,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
     /// its stream. Only ownership of interruption/background policy changes.
     func setManagedByMultiWatch(_ value: Bool) {
         managedByMultiWatch = value
+        if !value { lineProbesSuspended = false }
         updateInterruptionObservation()
     }
 
@@ -119,9 +122,14 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         let selection = hasClosed ? replaceStore(stoppingPrevious: false) : nil
         opened = true
         wantsPlayback = autoPlay
-        player.onPrepareStream = { [weak self] rotate in
+        player.onSmartLines = { [weak self] in
+            guard let self, self.opened, !self.isWorking, !self.lineProbesSuspended,
+                  !self.isBackgrounded || self.isPictureInPictureActive else { return nil }
+            return self.store.smartLines
+        }
+        player.onPrepareStream = { [weak self] request in
             guard let self, self.opened, self.wantsPlayback else { throw CancellationError() }
-            return try await self.store.prepareReplacementStream(rotateLine: rotate)
+            return try await self.store.prepareReplacementStream(request)
         }
         player.onCommitStream = { [weak self] prepared in
             guard let self, self.opened, self.wantsPlayback else { return }
@@ -157,6 +165,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         telemetry?.cancel()
         if !managedByMultiWatch { settings?.playerVolume = player.volume }
         store.cancelPendingStreamRequest()
+        player.onSmartLines = nil
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil
@@ -295,6 +304,13 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         }
     }
 
+    /// The error overlay requests playback explicitly. A paused menu selection stays paused.
+    func retryOnNextLine() {
+        guard opened, !isWorking, !player.isActive, store.lineCount > 1 else { return }
+        store.switchToNextLine()
+        play()
+    }
+
     func switchLine() {
         guard opened, !isWorking else { return }
         let restart = player.isActive
@@ -370,6 +386,7 @@ final class MobileRoomPlaybackSession<Player: MobilePlaybackEngine> {
         interruptionToken = nil
         #endif
         cancelPlayback()
+        player.onSmartLines = nil
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil

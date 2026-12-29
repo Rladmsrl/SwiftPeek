@@ -38,12 +38,18 @@ public protocol LiveSite: Sendable {
     /// 只解析指定线路。续接换流只需要一条线路；站点不支持时退回全量解析。
     /// 结果可能只包含部分线路，调用方需要与已有线路合并。
     func playURL(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String]) async throws -> LivePlayURL
+    /// Optional sampling must not trigger failover or a full second round of signing.
+    func probeURLs(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String]) async throws -> LivePlayURL
     func searchRooms(_ keyword: String, page: Int) async throws -> LiveSearchRoomResult
     func searchAnchors(_ keyword: String, page: Int) async throws -> LiveSearchAnchorResult
     func liveStatus(roomID: String) async throws -> Bool
 }
 
 public extension LiveSite {
+    func probeURLs(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String]) async throws -> LivePlayURL {
+        try await playURL(detail: detail, quality: quality, lineIDs: lineIDs)
+    }
+
     func recommendRooms() async throws -> LiveCategoryResult {
         try await recommendRooms(page: 1)
     }

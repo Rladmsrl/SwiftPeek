@@ -14,6 +14,9 @@ final class MultiWatchRoom<Player: MobilePlaybackEngine>: Identifiable {
     let title: String
     let playback: MobileRoomPlaybackSession<Player>
     var manualQuality = false
+    /// A completion callback may repeat indefinitely after failed signing.
+    /// Try each automatic transition once until the requested or actual quality changes.
+    fileprivate var automaticAttempt: (from: Int, to: Int)?
     var name: String { playback.store.detail?.userName ?? title }
 
     init(id: String, title: String, player: Player, site: (any LiveSite)? = nil) {
@@ -237,11 +240,13 @@ final class MultiWatchSession<Player: MobilePlaybackEngine> {
     func chooseQuality(_ index: Int, for room: MultiWatchRoom<Player>) {
         guard !room.playback.isWorking else { return }
         room.manualQuality = true
+        room.automaticAttempt = nil
         room.playback.chooseQuality(index)
     }
 
     func useAutomaticQuality(_ room: MultiWatchRoom<Player>) {
         room.manualQuality = false
+        room.automaticAttempt = nil
         scheduleQuality()
     }
 
@@ -264,7 +269,14 @@ final class MultiWatchSession<Player: MobilePlaybackEngine> {
                     // 弱网降过档的房间不再升回降档前的画质
                     let index = min(count - 1, max(preference.index(in: count, lastQualityName: nil, names: []),
                                                    room.playback.weakNetworkQualityFloor ?? 0))
-                    if index != room.playback.store.selectedQualityIndex { room.playback.chooseQuality(index) }
+                    let current = room.playback.store.selectedQualityIndex
+                    guard current != index else {
+                        room.automaticAttempt = nil
+                        continue
+                    }
+                    if let last = room.automaticAttempt, last.from == current, last.to == index { continue }
+                    room.automaticAttempt = (current, index)
+                    room.playback.chooseQuality(index)
                 }
             }
         }
@@ -314,6 +326,7 @@ final class MultiWatchSession<Player: MobilePlaybackEngine> {
             let audio = !muted && room.id == audibleID
             let backgroundAllowed = room.id == pipID || (audio && settings?.backgroundAudio == true)
             let hidden = focused && room.id != selectedID && !audio
+            room.playback.lineProbesSuspended = constrained || (focused && room.id != selectedID)
             room.playback.setBackgroundAudio(backgroundAllowed)
             room.playback.setPictureInPictureActive(room.id == pipID)
             room.playback.setSceneBackgrounded(backgrounded)

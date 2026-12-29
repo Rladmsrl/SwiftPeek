@@ -58,15 +58,16 @@ struct ReplayListView: View {
                 }
             }
             .padding(16)
-            if store.isLoadingMore { ProgressView().padding(.bottom, 24) }
-            PhaseStateView(phase: store.phase, isEmpty: store.shows.isEmpty, emptyText: "这位主播还没有公开录像") {
+            PageFooter(loading: store.isLoadingMore, canLoadMore: store.canLoadMore, load: store.loadNextPage)
+                .padding(.bottom, 16)
+            PhaseStateView(phase: store.phase, isEmpty: store.shows.isEmpty && !store.canLoadMore, emptyText: "这位主播还没有公开录像") {
                 Task { await store.refresh() }
             }
         }
         .navigationTitle("录像")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.refresh() }
-        .task { if store.shows.isEmpty { await store.refresh() } }
+        .task { if store.shows.isEmpty && !store.canLoadMore { await store.refresh() } }
     }
 }
 
@@ -236,10 +237,8 @@ struct ReplayView: View {
         }
         .onChange(of: detail?.roomID) { _, id in
             guard list == nil, let id, !id.isEmpty else { return }
-            let store = ReplayListStore(roomID: id)
-            list = store
-            listRefreshTask?.cancel()
-            listRefreshTask = Task { await store.refresh() }
+            list = ReplayListStore(roomID: id)
+            loadEpisodesIfNeeded()
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -268,6 +267,11 @@ struct ReplayView: View {
         .onChange(of: settings.autoPictureInPicture) { player.preparePiP(automatic: settings.autoPictureInPicture) }
     }
 
+    private func loadEpisodesIfNeeded() {
+        guard let list, listRefreshTask == nil, list.needsInitialRefresh else { return }
+        listRefreshTask = Task { await list.refresh() }
+    }
+
     private func start() {
         if homeTab == nil { homeTab = router.selectedTab }
         let reopening = closedReplay
@@ -277,6 +281,9 @@ struct ReplayView: View {
             started = false
         }
         foreground.player = session.player
+        // Disappearing cancels the list request even when playback survives a tab switch.
+        if list == nil, let roomID { list = ReplayListStore(roomID: roomID) }
+        loadEpisodesIfNeeded()
         guard !started else {
             // 切 Tab 回来：之前被别的页面接管而暂停的，在这里接管回来续播
             if foreground.resumeOnReturn { ForegroundPlayback.shared.claim(foreground) }
@@ -290,12 +297,6 @@ struct ReplayView: View {
         } else if let hashID = route.hashID {
             ForegroundPlayback.shared.claim(foreground)
             session.open(hashID: hashID, start: route.start)
-        }
-        if list == nil, let roomID = route.roomID {
-            let store = ReplayListStore(roomID: roomID)
-            list = store
-            listRefreshTask?.cancel()
-            listRefreshTask = Task { await store.refresh() }
         }
     }
 
@@ -745,10 +746,11 @@ struct ReplayView: View {
                         .listRowBackground(Color.clear)
                         .task { await list.loadMoreIfNeeded(current: show) }
                     }
-                    if list.phase == .loading && list.shows.isEmpty {
+                    if list.needsInitialRefresh {
                         ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
-                    } else if list.isLoadingMore {
-                        ProgressView().controlSize(.small).frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                    } else if list.canLoadMore {
+                        PageFooter(loading: list.isLoadingMore, canLoadMore: list.canLoadMore, load: list.loadNextPage)
+                            .listRowBackground(Color.clear)
                     } else if case .failed(let message) = list.phase, list.shows.isEmpty {
                         VStack(spacing: 8) {
                             Text(message).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)

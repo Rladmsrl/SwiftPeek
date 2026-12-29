@@ -83,7 +83,7 @@ struct ReviewFixesCheck {
         let beforePrepare = store.currentStreamURL
         let beforeLine = store.currentLineIndex
         await site.configure(lines: ["new-b", "new-a"])
-        let prepared = try await store.prepareReplacementStream(rotateLine: true)
+        let prepared = try await store.prepareReplacementStream(.rotate(target: nil))
         precondition(store.currentStreamURL == beforePrepare && store.currentLineIndex == beforeLine)
         store.commitReplacementStream(prepared)
         precondition(store.currentStreamURL == prepared.url && store.selectedQualityIndex == 2)
@@ -147,7 +147,7 @@ struct ReviewFixesCheck {
         // Buffered replacement stream confirms offline status instead of retrying indefinitely.
         await site.configure(fail: true, statuses: [false, false])
         do {
-            _ = try await store.prepareReplacementStream(rotateLine: true)
+            _ = try await store.prepareReplacementStream(.rotate(target: nil))
             fatalError("Offline replacement preparation unexpectedly succeeded")
         } catch let offline as LiveStreamOfflineError {
             precondition(offline.reason == "主播已下播" && store.offlineNotice == "主播已下播")
@@ -176,6 +176,23 @@ struct ReviewFixesCheck {
         await recommend.loadMoreIfNeeded(currentItem: recommend.rooms.last!)
         precondition(recommend.rooms.count == 11, "Transient pagination error permanently disabled loadMore")
         print("PASS: transient pagination failure keeps infinite scroll retryable")
+
+        var requested: [Int] = []
+        let pages = RecommendStore { page in
+            requested.append(page)
+            let ids = page < 4 ? ["hidden"] : page == 4 ? ["a", "a"] : ["a", "b", "b"]
+            return LiveCategoryResult(hasMore: page < 5, items: ids.map {
+                LiveRoomItem(roomID: $0, title: $0, cover: "", userName: $0, status: page < 4 ? .offline : .live)
+            })
+        }
+        await pages.refresh()
+        precondition(pages.rooms.isEmpty && pages.canLoadMore && requested == [1, 2, 3])
+        await pages.loadNextPage()
+        precondition(pages.rooms.map(\.id) == ["a"] && pages.canLoadMore)
+        await pages.loadMoreIfNeeded(currentItem: pages.rooms[0])
+        await pages.loadNextPage()
+        precondition(pages.rooms.map(\.id) == ["a", "b"] && !pages.canLoadMore && requested == [1, 2, 3, 4, 5])
+        print("PASS: bounded empty-page scanning allows manual continuation and deduplicates within and across pages")
 
         // Discover page must exclude offline, looping, and unconfirmed loopCandidate rooms,
         // and immediately evict any room later confirmed offline/looping.

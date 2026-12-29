@@ -2,10 +2,10 @@
 
 ## 版本
 
-两端只从 `shared/version.yml` 读取版本。当前版本为 0.8.10 (24)（iOS 0.8.10，macOS 仍停在 0.8.9）。每次发布递增版本和 build：
+两端只从 `shared/version.yml` 读取版本。当前双端版本为 0.8.16（构建 30）。每次发布递增版本和 build：
 
 ```sh
-python3 scripts/bump-version.py          # 0.8.10 -> 0.8.11，同时 build +1
+python3 scripts/bump-version.py          # 0.8.16 -> 0.8.17，同时 build +1
 python3 scripts/bump-version.py 0.9.0    # 显式指定更高版本
 ```
 
@@ -80,3 +80,7 @@ iOS IPA 上传后应下载回验，并将其摘要加入同一版本的 SHA256SU
 ## iOS 0.8.10 发布
 
 只发布 iOS：[iPhone Duo 展开内屏方向锁定与 iOS 0.8.9 启动崩溃修复](release-notes/0.8.10-ios.md)。版本与 build 同步递增到 0.8.10 (24)，macOS 仍停在 0.8.9，本版未构建、未发布 macOS 产物。沿用解包审计和下载回验流程。
+
+## 双端 0.8.16 发布
+
+[iOS 更新说明](release-notes/0.8.16-ios.md) 和 [macOS 更新说明](release-notes/0.8.16-macos.md) 对应同一提交。两端都增加智能选线，并修复录像进度、列表翻页和关注导入问题。

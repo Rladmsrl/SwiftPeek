@@ -405,8 +405,13 @@ private struct MultiWatchTile: View {
             }
         }
         .disabled(room.playback.isWorking)
+        if room.playback.store.supportsSmartLines {
+            Toggle("智能选线", isOn: Bindable(room.playback.store).smartLineEnabled)
+        }
         if room.playback.store.lineCount > 1 {
-            Button("切换线路") { room.playback.switchLine() }.disabled(room.playback.isWorking)
+            Button("手动切线（当前线路 \(room.playback.store.currentLineIndex + 1)）") {
+                room.playback.switchLine()
+            }.disabled(room.playback.isWorking)
         }
         if workspace.rooms.count > 1 {
             Menu("交换位置") {
@@ -514,7 +519,7 @@ struct MultiWatchPicker: View {
                             row(id: room.roomID, title: room.userName, subtitle: room.title)
                                 .task { await search.loadMoreIfNeeded(currentRoom: room) }
                         }
-                        if search.isLoadingMore { ProgressView().frame(maxWidth: .infinity) }
+                        PageFooter(loading: search.isLoadingMore, canLoadMore: search.canLoadMore, load: search.loadNextPage)
                         if search.phase == .loading && search.rooms.isEmpty { ProgressView("搜索中…") }
                         if case .failed(let error) = search.phase {
                             HStack {
@@ -523,7 +528,7 @@ struct MultiWatchPicker: View {
                                 Button("重试") { search.search() }.buttonStyle(.bordered).controlSize(.small)
                             }
                         }
-                        if search.phase == .loaded && search.rooms.isEmpty { Text("没有找到直播间") }
+                        if search.phase == .loaded && search.rooms.isEmpty && !search.canLoadMore { Text("没有找到直播间") }
                         if search.phase == .idle { Text("输入主播名后搜索，也可直接粘贴房间号或斗鱼链接").foregroundStyle(.secondary) }
                     }
                 }

@@ -56,9 +56,13 @@ final class MacRoomSession {
         pip.onRequestPause = { [weak self] in self?.togglePlayback() }
         pip.onStateChange = { [weak self] in self?.pipActive = $0 }
         player.onNeedsFreshStream = { [weak self] in self?.reconnect() }
-        player.onPrepareStream = { [weak self] rotate in
+        player.onSmartLines = { [weak self] in
+            guard let self, self.opened, !self.isWorking else { return nil }
+            return self.store.smartLines
+        }
+        player.onPrepareStream = { [weak self] request in
             guard let self, self.opened else { throw CancellationError() }
-            return try await self.store.prepareReplacementStream(rotateLine: rotate)
+            return try await self.store.prepareReplacementStream(request)
         }
         player.onCommitStream = { [weak self] selection in
             guard let self, self.opened else { return }
@@ -262,6 +266,7 @@ final class MacRoomSession {
         settings?.playerVolume = player.volume
         pip.detach()
         player.onNeedsFreshStream = nil
+        player.onSmartLines = nil
         player.onPrepareStream = nil
         player.onCommitStream = nil
         player.onSustainedUnderrun = nil
@@ -562,6 +567,7 @@ struct MacRoomView: View {
             if expanded, session.store.lineCount >= 2 {
                 Button("线路 \(session.store.currentLineIndex + 1)") { session.switchLine() }
                     .font(.system(size: 11, weight: .medium)).disabled(session.isWorking)
+                    .help("手动切换到下一条线路并关闭智能选线")
             }
             PlayerDanmakuControl(isVisible: Binding(get: { session.store.isDanmakuVisible },
                                                     set: { session.store.isDanmakuVisible = $0 }),
@@ -582,7 +588,14 @@ struct MacRoomView: View {
             .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏")
             Menu {
                 Button("重新加载直播间") { session.retry() }
-                Button("切换播放线路") { session.switchLine() }.disabled(session.store.lineCount < 2 || session.isWorking)
+                if session.store.supportsSmartLines {
+                    Toggle("智能选线", isOn: Bindable(session.store).smartLineEnabled)
+                }
+                if session.store.lineCount > 1 {
+                    Button("手动切线（当前线路 \(session.store.currentLineIndex + 1)）") {
+                        session.switchLine()
+                    }.disabled(session.isWorking)
+                }
                 if !expanded {
                     Divider()
                     Menu("音量") {
@@ -655,7 +668,9 @@ struct MacRoomView: View {
                 }
                 Spacer(minLength: 6)
                 FollowButton(isFollowed: followed) {
-                    if let detail = session.store.detail { library.toggleFollow(detail: detail) }
+                    if let detail = session.store.detail, !library.toggleFollow(detail: detail) {
+                        session.store.showTransientNotice("未能保存关注更改，请重试。")
+                    }
                 }
                 .controlSize(.small)
                 .disabled(session.store.detail == nil)

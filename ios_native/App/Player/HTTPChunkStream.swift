@@ -24,6 +24,14 @@ final class HTTPChunkStream: NSObject, @unchecked Sendable {
 
     private var session: URLSession?
     private var task: URLSessionDataTask?
+    private var priority = URLSessionTask.defaultPriority
+
+    func setPriority(_ value: Float) {
+        lock.withLock {
+            priority = value
+            task?.priority = value
+        }
+    }
     private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var isCancelled = false
     private var didFinish = false
@@ -61,6 +69,7 @@ final class HTTPChunkStream: NSObject, @unchecked Sendable {
             }
             self.session = session
             self.task = task
+            task.priority = self.priority
             self.lock.unlock()
 
             continuation.onTermination = { [weak self] _ in

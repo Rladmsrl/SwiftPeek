@@ -132,7 +132,7 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: settings.historyLimit) { _, limit in
             // 调小上限立即生效，而不是等下一次写入才裁剪
-            library.trimHistory(to: limit)
+            if !library.trimHistory(to: limit) { privacyError = "未能更新本地观看记录，请重试。" }
         }
         .confirmationDialog(
             "恢复全部设置为默认值？",
@@ -155,7 +155,9 @@ struct SettingsView: View {
             isPresented: $showClearFollowsConfirm,
             titleVisibility: .visible
         ) {
-            Button("清空关注", role: .destructive) { library.clearFollows() }
+            Button("清空关注", role: .destructive) {
+                if !library.clearFollows() { privacyError = "未能清空关注，请重试。" }
+            }
             Button("取消", role: .cancel) {}
         }
     }

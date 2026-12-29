@@ -7,7 +7,11 @@ import SimpleLiveKit
 actor ReplayDanmakuCache {
     private let loader: @Sendable (Int) async throws -> DouyuReplayDanmakuBatch
     private var cached: [Int: DouyuReplayDanmakuBatch] = [:]
-    private var inFlight: [Int: Task<DouyuReplayDanmakuBatch, Error>] = [:]
+    private struct Request {
+        let task: Task<DouyuReplayDanmakuBatch, Error>
+        var consumers: Set<UUID>
+    }
+    private var inFlight: [Int: Request] = [:]
 
     init(load: @escaping @Sendable (Int) async throws -> DouyuReplayDanmakuBatch) {
         self.loader = load
@@ -16,19 +20,33 @@ actor ReplayDanmakuCache {
     func batch(from start: Int) async throws -> DouyuReplayDanmakuBatch {
         try Task.checkCancellation()
         if let hit = cached[start] { return hit }
-        if let existing = inFlight[start] { return try await existing.value }
-        let loader = self.loader
-        let task = Task { try await loader(start) }
-        inFlight[start] = task
-        do {
+        let id = UUID()
+        let task: Task<DouyuReplayDanmakuBatch, Error>
+        if let existing = inFlight[start] {
+            task = existing.task
+            inFlight[start]?.consumers.insert(id)
+        } else {
+            let loader = self.loader
+            task = Task { try await loader(start) }
+            inFlight[start] = Request(task: task, consumers: [id])
+        }
+        return try await withTaskCancellationHandler {
+            defer { release(start, id: id) }
             let value = try await task.value
-            inFlight[start] = nil
+            try Task.checkCancellation()
             if cached.count < 120 { cached[start] = value }
             return value
-        } catch {
-            inFlight[start] = nil
-            throw error
+        } onCancel: {
+            Task { await self.release(start, id: id) }
         }
+    }
+
+    // Feed and heat may share a window. Release by consumer identity so a late
+    // cancellation cannot tear down a later request for the same timestamp.
+    private func release(_ start: Int, id: UUID) {
+        guard inFlight[start]?.consumers.remove(id) != nil,
+              inFlight[start]?.consumers.isEmpty == true else { return }
+        inFlight.removeValue(forKey: start)?.task.cancel()
     }
 }
 
@@ -108,7 +126,10 @@ final class ReplayDanmakuFeed {
         }
     }
 
+    isolated deinit { task?.cancel() }
+
     func stop() {
+        isLoading = false
         generation += 1
         task?.cancel()
         task = nil
@@ -261,6 +282,8 @@ final class ReplayDanmakuHeat {
             }
         }
     }
+
+    isolated deinit { task?.cancel() }
 
     func stop() {
         task?.cancel()

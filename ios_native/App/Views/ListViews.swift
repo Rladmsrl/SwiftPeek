@@ -42,13 +42,10 @@ struct RecommendView: View {
                 RoomGrid(rooms: store.rooms) { await store.loadMoreIfNeeded(currentItem: $0) }
                     .padding(.top, 4)
 
-                if store.isLoadingMore {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.vertical, 16)
-                }
+                PageFooter(loading: store.isLoadingMore, canLoadMore: store.canLoadMore, load: store.loadNextPage)
+                    .padding(.vertical, 12)
 
-                PhaseStateView(phase: store.phase, isEmpty: store.rooms.isEmpty) {
+                PhaseStateView(phase: store.phase, isEmpty: store.rooms.isEmpty && !store.canLoadMore) {
                     Task { await store.refresh() }
                 }
             }
@@ -57,7 +54,7 @@ struct RecommendView: View {
             .refreshable { await store.refresh() }
             // 从直播间返回、切回 Tab 都不自动刷新，否则已翻过的几页会被第一页替换、位置丢失。
             // 只在回到 App 且列表正显示时按过期刷新，或由用户下拉刷新。
-            .task { if store.rooms.isEmpty { await store.refresh() } }
+            .task { if store.rooms.isEmpty && !store.canLoadMore { await store.refresh() } }
             .onAppear { isShowing = true }
             .onDisappear { isShowing = false }
             .refreshesWhenReturning { if isShowing { await store.refreshIfStale() } }
@@ -133,20 +130,17 @@ struct CategoryRoomsView: View {
             RoomGrid(rooms: store.rooms) { await store.loadMoreIfNeeded(currentItem: $0) }
                 .padding(.top, 4)
 
-            if store.isLoadingMore {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.vertical, 16)
-            }
+            PageFooter(loading: store.isLoadingMore, canLoadMore: store.canLoadMore, load: store.loadNextPage)
+                .padding(.vertical, 12)
 
-            PhaseStateView(phase: store.phase, isEmpty: store.rooms.isEmpty) {
+            PhaseStateView(phase: store.phase, isEmpty: store.rooms.isEmpty && !store.canLoadMore) {
                 Task { await store.refresh() }
             }
         }
         .navigationTitle(store.category.name)
         .refreshable { await store.refresh() }
         // 与推荐页一致：返回时不自动刷新，回到 App 且列表正显示时才按过期刷新
-        .task { if store.rooms.isEmpty { await store.refresh() } }
+        .task { if store.rooms.isEmpty && !store.canLoadMore { await store.refresh() } }
         .onAppear { isShowing = true }
         .onDisappear { isShowing = false }
         .refreshesWhenReturning { if isShowing { await store.refreshIfStale() } }
@@ -225,11 +219,8 @@ struct SearchView: View {
                     .padding(.horizontal, 16)
                 }
 
-                if store.isLoadingMore {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.vertical, 16)
-                }
+                PageFooter(loading: store.isLoadingMore, canLoadMore: store.canLoadMore, load: store.loadNextPage)
+                    .padding(.vertical, 12)
 
                 if store.phase == .idle {
                     ContentUnavailableView {
@@ -241,7 +232,7 @@ struct SearchView: View {
                 } else {
                     PhaseStateView(
                         phase: store.phase,
-                        isEmpty: store.scope == .rooms ? store.rooms.isEmpty : store.anchors.isEmpty,
+                        isEmpty: !store.canLoadMore && (store.scope == .rooms ? store.rooms.isEmpty : store.anchors.isEmpty),
                         emptyText: "没有找到结果"
                     ) {
                         store.search()

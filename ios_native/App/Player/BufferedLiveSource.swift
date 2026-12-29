@@ -22,6 +22,8 @@ actor LiveTagBuffer {
         /// Raw FLV timestamp of the oldest buffered media tag (the start keyframe before consumption).
         let firstTimestamp: UInt32?
         let lastTimestamp: UInt32?
+        /// Last received video DTS, retained even when the renderer drains the queue.
+        let receivedVideoMS: UInt32?
         /// The producer is waiting for room, so silence on the socket is expected.
         let capacityLimited: Bool
     }
@@ -40,6 +42,7 @@ actor LiveTagBuffer {
     /// Newest media timestamp seen, not the last pushed: audio and video interleave
     /// with small inversions, and an unsigned difference would wrap to ~49 days.
     private var lastTimestamp: UInt32?
+    private var receivedVideoMS: UInt32?
     private var timelineOffsetMS: Int64 = 0
     private var virtualFirstMS: Int64?
     private var virtualLastMS: Int64?
@@ -160,6 +163,7 @@ actor LiveTagBuffer {
                 lastTimestamp = tag.timestamp
             }
             let virtual = timelineOffsetMS + Int64(tag.timestamp)
+            if tag.type == .video { receivedVideoMS = tag.timestamp }
             timelineMS = virtual
             if firstTimestamp == nil {
                 firstTimestamp = tag.timestamp
@@ -183,7 +187,8 @@ actor LiveTagBuffer {
     func snapshot() -> Snapshot {
         Snapshot(seconds: seconds, bytes: bytes, count: queue.count - cursor,
                  ready: started && (seconds >= Self.targetSeconds || capacityLimited), ended: ended, error: error,
-                 firstTimestamp: firstTimestamp, lastTimestamp: lastTimestamp, capacityLimited: capacityLimited)
+                 firstTimestamp: firstTimestamp, lastTimestamp: lastTimestamp,
+                 receivedVideoMS: receivedVideoMS, capacityLimited: capacityLimited)
     }
     func pop() -> FLVTag? {
         guard cursor < queue.count else { return nil }
@@ -288,12 +293,13 @@ final class BufferedLiveSource: @unchecked Sendable {
     /// nil until the first byte; a silent open socket is detected from this, not from the renderer.
     var lastReceivedAt: TimeInterval? { receipt.lastReceivedAt }
 
-    init(request: URLRequest, diagnosticID: String, configuration: URLSessionConfiguration? = nil) {
+    init(request: URLRequest, diagnosticID: String, configuration: URLSessionConfiguration? = nil, probing: Bool = false) {
         let stream = HTTPChunkStream(diagnosticID: diagnosticID, configuration: configuration)
         self.stream = stream
+        if probing { stream.setPriority(URLSessionTask.lowPriority) }
         let buffer = self.buffer
         let receipt = self.receipt
-        producer = Task.detached(priority: .userInitiated) {
+        producer = Task.detached(priority: probing ? .utility : .userInitiated) {
             await withTaskCancellationHandler {
                 defer { stream.cancel() }
                 do {
@@ -323,6 +329,7 @@ final class BufferedLiveSource: @unchecked Sendable {
             } onCancel: { stream.cancel() }
         }
     }
+    func promote() { stream.setPriority(URLSessionTask.defaultPriority) }
     func cancel() { producer.cancel(); stream.cancel() }
     deinit { producer.cancel(); stream.cancel() }
 }
@@ -341,33 +348,43 @@ struct ReadyLiveReplacement: @unchecked Sendable {
 actor LiveReplacementMailbox {
     enum Outcome {
         case ready(ReadyLiveReplacement)
+        case deferred
+        case assessed([String: Double])
         case failed(String)
         case giveUp(String)
     }
     private var result: (outcome: Outcome, token: UInt64)?
     private var acceptedToken: UInt64 = 0
     private var closed = false
+    private let sources: BufferedSourceRegistry?
+
+    init(sources: BufferedSourceRegistry? = nil) { self.sources = sources }
+
+    private func discard(_ outcome: Outcome?) {
+        guard case .ready(let candidate) = outcome else { return }
+        candidate.source.cancel()
+        sources?.remove(candidate.source)
+    }
+
     func put(_ value: Outcome, token: UInt64 = 0) {
         guard !closed, token >= acceptedToken else {
-            if case .ready(let candidate) = value { candidate.source.cancel() }
+            discard(value)
             return
         }
-        if case .ready(let previous)? = result?.outcome {
-            previous.source.cancel()
-        }
+        discard(result?.outcome)
         result = (value, token)
     }
     func invalidate(nextToken: UInt64) {
         acceptedToken = max(acceptedToken, nextToken)
         if let current = result, current.token < acceptedToken {
-            if case .ready(let candidate) = current.outcome { candidate.source.cancel() }
+            discard(current.outcome)
             result = nil
         }
     }
     func take() -> Outcome? { defer { result = nil }; return result?.outcome }
     func close() {
         closed = true
-        if case .ready(let candidate)? = result?.outcome { candidate.source.cancel() }
+        discard(result?.outcome)
         result = nil
     }
 }
@@ -398,5 +415,109 @@ final class BufferedSourceRegistry: @unchecked Sendable {
         sources.removeAll()
         lock.unlock()
         active.forEach { $0.cancel() }
+    }
+}
+
+/// Short, sequential samples of compressed video only. No renderer, decoder
+/// or extra playback clock. The active socket is sampled in place.
+struct LiveLineAssessment {
+    let active: BufferedLiveSource
+    let sources: BufferedSourceRegistry
+    let diagnosticID: String
+
+    private func open(_ selection: PreparedPlaybackStream) -> BufferedLiveSource? {
+        guard !Task.isCancelled, let url = URL(string: selection.url) else { return nil }
+        // The winning socket becomes the live stream. Bound the sample in
+        // sample(), leaving the regular playback timeout in place afterwards.
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        selection.stream.headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let source = BufferedLiveSource(request: request, diagnosticID: diagnosticID, probing: true)
+        sources.insert(source)
+        return source
+    }
+
+    private func close(_ source: BufferedLiveSource) {
+        source.cancel()
+        sources.remove(source)
+    }
+
+    /// Ignore the initial burst, and measure the same period on both sockets.
+    private func sample(_ candidate: BufferedLiveSource) async throws -> (playing: Double, candidate: Double)? {
+        let start = ProcessInfo.processInfo.systemUptime
+        var playing: LiveLineWindow?
+        var alternate: LiveLineWindow?
+        while !Task.isCancelled {
+            try await Task.sleep(for: .milliseconds(100))
+            let current = await active.buffer.snapshot()
+            let next = await candidate.buffer.snapshot()
+            let now = ProcessInfo.processInfo.systemUptime
+            guard !current.ended, !current.capacityLimited else { throw CancellationError() }
+            guard !next.ended, !next.capacityLimited, now - start < LiveLinePolicy.sampleTimeout else { return nil }
+            guard now - candidate.startedAt >= 0.3, let a = current.receivedVideoMS, let b = next.receivedVideoMS else { continue }
+            if playing == nil {
+                playing = LiveLineWindow(now: now, videoMS: a)
+                alternate = LiveLineWindow(now: now, videoMS: b)
+            }
+            playing?.observe(now: now, videoMS: a)
+            alternate?.observe(now: now, videoMS: b)
+            if let baseline = playing?.score(at: now), let score = alternate?.score(at: now) {
+                return (baseline, score)
+            }
+        }
+        throw CancellationError()
+    }
+
+    /// Compare every resolved alternative, then independently confirm the
+    /// winner. Reuse the last socket if it won. Never keep two probes open.
+    func evaluate(_ batch: PreparedPlaybackStream,
+                  overlapReady: (LiveTagBuffer.Snapshot) -> Bool,
+                  enabled: () async -> Bool) async throws -> LiveReplacementMailbox.Outcome {
+        var ranking = LiveLineRanking()
+        var openSource: BufferedLiveSource?
+        defer { if let openSource { close(openSource) } }
+        for id in batch.probeLineIDs {
+            try Task.checkCancellation()
+            guard await enabled() else { throw CancellationError() }
+            guard let selection = batch.candidate(id), let candidate = open(selection) else { continue }
+            openSource = candidate
+            if let result = try await sample(candidate) {
+                ranking.record(id, candidate: result.candidate, playing: result.playing)
+            }
+            if id != batch.probeLineIDs.last || ranking.winner != id {
+                close(candidate)
+                openSource = nil
+            }
+        }
+        guard let best = ranking.winner, await enabled(), let selection = batch.candidate(best),
+              let candidate = openSource ?? open(selection) else { return .assessed(ranking.scores) }
+        openSource = candidate
+        // If the leading CDN fails confirmation, don't recommend that stale
+        // result to emergency recovery.
+        let keep = LiveReplacementMailbox.Outcome.assessed(ranking.scores.filter { $0.key != best })
+        // Recheck just before handoff. If the winning line needed a fresh
+        // socket, first let it accumulate enough media to span the sample.
+        let deadline = ProcessInfo.processInfo.systemUptime + LiveLinePolicy.confirmationTimeout
+        while true {
+            let snapshot = await candidate.buffer.snapshot()
+            guard !snapshot.ended, !snapshot.capacityLimited,
+                  ProcessInfo.processInfo.systemUptime < deadline - LiveLineWindow.duration else { return keep }
+            if snapshot.seconds >= LiveTagBuffer.targetSeconds - LiveLineWindow.duration { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard let confirmation = try await sample(candidate),
+              LiveLineRanking.better(confirmation.candidate, than: confirmation.playing) else { return keep }
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try Task.checkCancellation()
+            let next = await candidate.buffer.snapshot()
+            guard !next.ended, !next.capacityLimited,
+                  ProcessInfo.processInfo.systemUptime - (candidate.lastReceivedAt ?? candidate.startedAt) < 0.5
+            else { return keep }
+            if next.seconds >= LiveTagBuffer.targetSeconds && overlapReady(next) {
+                openSource = nil
+                return .ready(ReadyLiveReplacement(source: candidate, selection: selection))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return keep
     }
 }

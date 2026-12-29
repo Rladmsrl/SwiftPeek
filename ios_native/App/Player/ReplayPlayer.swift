@@ -99,11 +99,6 @@ final class ReplayPlayer {
         playerLayer.backgroundColor = CGColor(gray: 0, alpha: 1)
         player.automaticallyWaitsToMinimizeStalling = true
         player.preventsDisplaySleepDuringVideoPlayback = true
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(value: 1, timescale: 4), queue: .main
-        ) { [weak self] time in
-            MainActor.assumeIsolated { self?.tick(time) }
-        }
         playerObservations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.syncState() }
         })
@@ -150,6 +145,19 @@ final class ReplayPlayer {
 
     // MARK: 加载
 
+    /// Drop the previous media before fetching details for another recording.
+    /// Keep the player, layer and PiP wiring available for the next item.
+    func unload() {
+        backgroundTask?.cancel()
+        pause()
+        state = .idle
+        clearItem()
+        currentTime = 0
+        bufferedTime = 0
+        duration = 0
+        videoSize = nil
+    }
+
     func load(url: URL, at start: TimeInterval, autoplay: Bool) {
         guard !isShutDown else { return }
         clearItem()
@@ -168,6 +176,15 @@ final class ReplayPlayer {
         let item = AVPlayerItem(asset: asset)
         observe(item)
         player.replaceCurrentItem(with: item)
+        let token = itemGeneration
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 4), queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, self.itemGeneration == token else { return }
+                self.tick(time)
+            }
+        }
     }
 
     private func observe(_ item: AVPlayerItem) {
@@ -349,6 +366,8 @@ final class ReplayPlayer {
     private func clearItem() {
         itemGeneration += 1
         seekGeneration += 1
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
         #if os(iOS)
         // Return to the system player layer while the new item gets ready.
         // The compositor must not keep painting the preceding item's last frame.
@@ -384,8 +403,6 @@ final class ReplayPlayer {
         state = .idle
         clearItem()
         playerObservations.removeAll()
-        if let timeObserver { player.removeTimeObserver(timeObserver) }
-        timeObserver = nil
         #if os(iOS)
         MobilePlaybackInterruption.shared.remove(interruptionToken)
         interruptionToken = nil

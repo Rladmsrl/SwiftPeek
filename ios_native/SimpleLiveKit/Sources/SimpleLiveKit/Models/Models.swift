@@ -51,6 +51,14 @@ public enum LiveRoomStatus: Hashable, Sendable {
     }
 }
 
+public extension Array where Element: Identifiable {
+    /// Keep the first occurrence in response order, including duplicates within one page.
+    func deduplicatedByID(excluding existing: [Element] = []) -> [Element] {
+        var seen = Set(existing.map(\.id))
+        return filter { seen.insert($0.id).inserted }
+    }
+}
+
 public struct LiveRoomItem: Identifiable, Hashable, Sendable {
     public var id: String { roomID }
     public let roomID: String

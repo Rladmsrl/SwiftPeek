@@ -415,11 +415,13 @@ struct RoomView: View {
                 HStack(spacing: 10) {
                     Button("重试") { startPlaybackNow() }
                     if store.lineCount > 1 {
-                        Button("切换线路") { playback.switchLine() }
+                        Button("切换线路") { playback.retryOnNextLine() }
                     }
                 }
                 .buttonStyle(.glass)
                 .font(.caption)
+                .disabled(playback.isWorking)
+                if playback.isWorking { ProgressView().tint(.white) }
             }
             .foregroundStyle(.white)
 
@@ -537,9 +539,12 @@ struct RoomView: View {
                         }
                     }
                 }
+                if store.supportsSmartLines || store.lineCount > 1 { Divider() }
+                if store.supportsSmartLines {
+                    Toggle("智能选线", isOn: Bindable(store).smartLineEnabled)
+                }
                 if store.lineCount > 1 {
-                    Divider()
-                    Button("切换线路（当前线路 \(store.currentLineIndex + 1)）") {
+                    Button("手动切线（当前线路 \(store.currentLineIndex + 1)）") {
                         playback.switchLine()
                         resetControlsTimer()
                     }
@@ -838,7 +843,9 @@ struct RoomView: View {
                 FollowButton(isFollowed: isFollowed) {
                     // 只在按钮显示的状态与关注记录一致时切换，状态不同步时不会误取消
                     guard let detail = store.detail, library.isFollowed(detail.roomID) == isFollowed else { return }
-                    library.toggleFollow(detail: detail)
+                    if !library.toggleFollow(detail: detail) {
+                        store.showTransientNotice("未能保存关注更改，请重试。")
+                    }
                 }
                 .disabled(store.detail == nil)
             }

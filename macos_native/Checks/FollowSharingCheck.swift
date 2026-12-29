@@ -95,10 +95,49 @@ struct FollowSharingCheck {
         precondition(trimmedCount == 2 && trimmed.history.map(\.roomID) == ["2", "1"])
         print("PASS: history merges newest-per-room, respects the disabled toggle and limit, and survives reload")
 
+        try checkWriteFailures(base)
         try checkDamagedFilesArePreserved(base.appendingPathComponent("damaged"))
         try await checkFollowStatusRefresh(base.appendingPathComponent("status"))
         await checkQuietRefreshKeepsPaging()
         await checkConfirmationNotStranded()
+    }
+
+    @MainActor private static func checkWriteFailures(_ base: URL) throws {
+        let fm = FileManager.default
+        let dir = base.appendingPathComponent("failure")
+        let saved = base.appendingPathComponent("preserved")
+        let store = LibraryStore(storageDirectory: dir)
+        precondition(store.follow(detail: detail("1")))
+        precondition(store.recordHistory(detail: detail("1"), limit: 10))
+        let oldStatus = store.roomStatus
+        try fm.moveItem(at: dir, to: saved)
+        precondition(!store.clearFollows() && !store.unfollow(roomID: "1") && !store.follow(detail: detail("2")))
+        precondition(!store.removeHistory(at: IndexSet(integer: 0)) && !store.trimHistory(to: 0))
+        precondition(store.follows.map(\.id) == ["1"] && store.history.map(\.id) == ["1"] && store.roomStatus == oldStatus)
+        try fm.moveItem(at: saved, to: dir)
+        precondition(LibraryStore(storageDirectory: dir).follows.count == 1 && store.clearFollows())
+        precondition(LibraryStore(storageDirectory: dir).follows.isEmpty)
+        print("PASS: local write failures preserve follow/history records and status until a successful retry")
+
+        let doc = FollowTransferDocument(rooms: [FollowTransferRoom(roomID: "2", userName: "b", title: "")],
+            history: [FollowTransferHistory(roomID: "2", userName: "b", title: "", watchedAt: Date())])
+        for hasOriginal in [false, true] {
+            let root = base.appendingPathComponent(hasOriginal ? "update" : "new")
+            let target = LibraryStore(storageDirectory: root)
+            let followsURL = root.appendingPathComponent("follows.json")
+            let historyURL = root.appendingPathComponent("history.json")
+            if hasOriginal { precondition(target.follow(detail: detail("1"))) }
+            let original = try? Data(contentsOf: followsURL)
+            try fm.createDirectory(at: historyURL, withIntermediateDirectories: false)
+            do { _ = try target.mergeFollows(doc, historyLimit: 10); fatalError("Second write should fail") }
+            catch { precondition(target.history.isEmpty && target.follows.count == (hasOriginal ? 1 : 0)) }
+            let restored = try? Data(contentsOf: followsURL)
+            precondition(restored == original)
+            try fm.removeItem(at: historyURL)
+            let retry = try target.mergeFollows(doc, historyLimit: 10)
+            precondition(retry.follows == 1 && retry.history == 1)
+        }
+        print("PASS: a failed history write rolls back an import with or without a previous follow file")
     }
 
     /// A card that scrolls away while queued must not leave the room stuck unconfirmed for the next card.
@@ -111,7 +150,7 @@ struct FollowSharingCheck {
             if id == "flaky", failOnce { failOnce = false; throw LiveCoreError("fixture") }
             return .live
         })
-        func room(_ id: String) -> LiveRoomItem { LiveRoomItem(roomID: id, title: "", cover: "", userName: "", status: .loopCandidate) }
+        @Sendable func room(_ id: String) -> LiveRoomItem { LiveRoomItem(roomID: id, title: "", cover: "", userName: "", status: .loopCandidate) }
         // Fill all four slots, then queue "target" behind them and scroll it away.
         let busy = (0..<RoomStatusConfirmations.concurrency).map { i in Task { await confirmations.confirmIfNeeded(room("busy\(i)")) } }
         try? await Task.sleep(for: .milliseconds(5))

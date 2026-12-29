@@ -164,7 +164,9 @@ struct FollowImportPreviewView: View {
                             if merged.follows > 0 {
                                 Task { await library.refreshFollowStatusOnAppear() }
                             }
-                        } catch { importError = "未能保存：\(error.localizedDescription)" }
+                        } catch {
+                            importError = (error as? LiveCoreError)?.localizedDescription ?? "未能保存合并结果，请重试。"
+                        }
                     }
                     .buttonStyle(.glassProminent)
                     .tint(Theme.accent)

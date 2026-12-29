@@ -29,6 +29,7 @@ struct MacLibraryView: View {
     @State private var query = ""
     @State private var linkError: String?
     @State private var showClearHistoryConfirm = false
+    @State private var removalFailed = false
     @FocusState private var searchFocused: Bool
     @Environment(AppSettings.self) private var settings
     @Environment(LibraryStore.self) private var library
@@ -113,8 +114,13 @@ struct MacLibraryView: View {
         .alert("打开直播间失败", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
             Button("好") { linkError = nil }
         } message: { Text(linkError ?? "") }
+        .alert("未能删除本地记录，请重试。", isPresented: $removalFailed) {
+            Button("好", role: .cancel) {}
+        }
         .confirmationDialog("清空列表中的直播观看历史？", isPresented: $showClearHistoryConfirm) {
-            Button("清空", role: .destructive) { try? library.clearHistory() }
+            Button("清空", role: .destructive) {
+                do { try library.clearHistory() } catch { removalFailed = true }
+            }
             Button("取消", role: .cancel) {}
         }
         .background {
@@ -177,10 +183,11 @@ struct MacLibraryView: View {
         switch section {
         case .recommend:
             MacRoomGrid(rooms: recommend.rooms, phase: recommend.phase, isLoadingMore: recommend.isLoadingMore,
+                        canLoadMore: recommend.canLoadMore, loadNextPage: recommend.loadNextPage,
                         open: openRoom, openReplays: openReplays,
                         retry: { Task { await recommend.refresh() } },
                         loadMore: { await recommend.loadMoreIfNeeded(currentItem: $0) })
-                .task { if recommend.rooms.isEmpty { await recommend.refresh() } else { await recommend.refreshIfStale() } }
+                .task { if recommend.rooms.isEmpty && !recommend.canLoadMore { await recommend.refresh() } else { await recommend.refreshIfStale() } }
                 .refreshesWhenReturning { await recommend.refreshIfStale() }
         case .categories:
             categoryContent
@@ -304,7 +311,7 @@ struct MacLibraryView: View {
                             Divider()
                             Button("取消关注", role: .destructive) {
                                 if let index = library.follows.firstIndex(where: { $0.roomID == item.roomID }) {
-                                    library.removeFollows(at: IndexSet(integer: index))
+                                    removalFailed = !library.removeFollows(at: IndexSet(integer: index))
                                 }
                             }
                         }
@@ -331,7 +338,7 @@ struct MacLibraryView: View {
                                 Divider()
                                 Button("删除记录", role: .destructive) {
                                     if let index = library.history.firstIndex(where: { $0.roomID == item.roomID }) {
-                                        library.removeHistory(at: IndexSet(integer: index))
+                                        removalFailed = !library.removeHistory(at: IndexSet(integer: index))
                                     }
                                 }
                             }
@@ -358,11 +365,12 @@ struct MacLibraryView: View {
                 }
                 if search.scope == .rooms {
                     MacRoomGrid(rooms: search.rooms, phase: search.phase, isLoadingMore: search.isLoadingMore,
+                                canLoadMore: search.canLoadMore, loadNextPage: search.loadNextPage,
                                 open: openRoom, openReplays: openReplays,
                                 retry: { search.search() },
                                 loadMore: { await search.loadMoreIfNeeded(currentRoom: $0) })
                 } else {
-                    PhaseStateView(phase: search.phase, isEmpty: search.anchors.isEmpty, emptyText: "没有找到主播") { search.search() }
+                    PhaseStateView(phase: search.phase, isEmpty: search.anchors.isEmpty && !search.canLoadMore, emptyText: "没有找到主播") { search.search() }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 360), spacing: 8)], spacing: 4) {
                         ForEach(search.anchors) { anchor in
                             Button { openRoom(anchor.roomID) } label: {
@@ -372,9 +380,7 @@ struct MacLibraryView: View {
                             .task { await search.loadMoreIfNeeded(currentAnchor: anchor) }
                         }
                     }
-                    if search.isLoadingMore {
-                        ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 8)
-                    }
+                    PageFooter(loading: search.isLoadingMore, canLoadMore: search.canLoadMore, load: search.loadNextPage)
                 }
             }
         }
@@ -435,6 +441,7 @@ private struct MacCategoryRooms: View {
     var body: some View {
         ScrollView {
             MacRoomGrid(rooms: store.rooms, phase: store.phase, isLoadingMore: store.isLoadingMore,
+                        canLoadMore: store.canLoadMore, loadNextPage: store.loadNextPage,
                         open: open, openReplays: openReplays,
                         retry: { Task { await store.refresh() } },
                         loadMore: { await store.loadMoreIfNeeded(currentItem: $0) })

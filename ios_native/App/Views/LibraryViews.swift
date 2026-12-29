@@ -10,6 +10,7 @@ struct FollowView: View {
     @State private var path = NavigationPath()
     @State private var isShowing = false
     @State private var editMode: EditMode = .inactive
+    @State private var removalFailed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -84,6 +85,9 @@ struct FollowView: View {
                 }
             }
             .navigationTitle("关注")
+            .alert("未能取消关注，请重试。", isPresented: $removalFailed) {
+                Button("好", role: .cancel) {}
+            }
             .liveDestinations()
             .toolbar {
                 if !library.follows.isEmpty {
@@ -131,7 +135,8 @@ struct FollowView: View {
         .onDelete { offsets in
             // 分组后的下标映射回关注列表本身的下标
             let ids = Set(offsets.map { items[$0].roomID })
-            library.removeFollows(at: IndexSet(library.follows.indices.filter { ids.contains(library.follows[$0].roomID) }))
+            let positions = IndexSet(library.follows.indices.filter { ids.contains(library.follows[$0].roomID) })
+            removalFailed = !library.removeFollows(at: positions)
         }
     }
 }
@@ -198,7 +203,7 @@ struct HistoryView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-            .alert("未能清空历史，请重试。", isPresented: $clearFailed) {
+            .alert("未能删除观看记录，请重试。", isPresented: $clearFailed) {
                 Button("好", role: .cancel) {}
             }
     }
@@ -223,7 +228,7 @@ struct HistoryView: View {
                         }
                     }
                 }
-                .onDelete { library.removeHistory(at: $0) }
+                .onDelete { clearFailed = !library.removeHistory(at: $0) }
             }
         }
     }

@@ -104,7 +104,8 @@ final class FLVLivePlayer {
         defer { statsLock.unlock() }
         return _isRenewingStream
     }
-    @ObservationIgnored var onPrepareStream: (@MainActor (Bool) async throws -> PreparedPlaybackStream)?
+    @ObservationIgnored var onPrepareStream: (@MainActor (LiveStreamRequest) async throws -> PreparedPlaybackStream)?
+    @ObservationIgnored var onSmartLines: (@MainActor () -> LiveLineSelection?)?
     @ObservationIgnored var onCommitStream: (@MainActor (PreparedPlaybackStream) -> Void)?
     /// 带宽跟不上码率、短时间内反复卡顿时调用，由房间层决定是否降清晰度。
     @ObservationIgnored var onSustainedUnderrun: (@MainActor () -> Void)?
@@ -1058,6 +1059,15 @@ final class FLVLivePlayer {
         } onCancel: { sources.cancelAll() }
     }
 
+    private struct Preparation {
+        let request: LiveStreamRequest
+        let lines: LiveLineSelection?
+        let deadline: TimeInterval
+        let reserve: LiveProbeReserve?
+        let recovers: Bool
+        let task: Task<Void, Never>
+    }
+
     private func consumeBufferedPlayback(request: URLRequest, generation: UInt64, sources: BufferedSourceRegistry) async {
         guard isCurrent(generation) else { return }
         var source = BufferedLiveSource(request: request, diagnosticID: diagnosticID)
@@ -1068,12 +1078,14 @@ final class FLVLivePlayer {
         var initialized = false
         var policy = LiveHandoffPolicy(renewalAge: LiveHandoffPolicy.jitteredRenewalAge())
         var jitter = LiveJitterPolicy()
-        let mailbox = LiveReplacementMailbox()
-        var preparation: Task<Void, Never>?
-        /// The running preparation replaces a dead or silent source rather than a healthy one.
-        var preparationRecovers = false
-        var preparationNetwork: UInt64 = 0
+        var linePolicy = LiveLinePolicy(now: source.startedAt)
+        let mailbox = LiveReplacementMailbox(sources: sources)
+        var preparation: Preparation?
         var preparationToken: UInt64 = 0
+        var nextReserveCheck: TimeInterval = 0
+        var nextModeCheck: TimeInterval = 0
+        var nextPressureReport: TimeInterval = 0
+        let probeBudget = LiveLineProbeBudget.shared
         var lastDelivery = ProcessInfo.processInfo.systemUptime
         var lastReport: TimeInterval = 0
         var stableSince: TimeInterval?
@@ -1091,10 +1103,19 @@ final class FLVLivePlayer {
         var terminalFailure: String?
         defer {
             sources.cancelAll()
-            preparation?.cancel()
+            preparation?.task.cancel()
             // A prepared source may have been published just as cancellation won.
             Task { await mailbox.close() }
         }
+        // Compressed tags alone can look empty while a renderer holds several
+        // seconds. Read its clock only at admission and during an active probe.
+        func playableReserve(_ snapshot: LiveTagBuffer.Snapshot) -> Double {
+            let pending = Double(context.pendingAudioCount) * (1024.0 / max(1, context.audioTimeline.sampleRate))
+            let end = context.lastAudioQueuedEnd ?? context.lastQueuedEnd
+            let queued = end.seconds - synchronizer.currentTime().seconds
+            return snapshot.seconds + pending + max(0, queued)
+        }
+
         await setState(.buffering, generation: generation)
         while isCurrent(generation) {
             let now = ProcessInfo.processInfo.systemUptime
@@ -1102,26 +1123,43 @@ final class FLVLivePlayer {
             guard isCurrent(generation) else { return }
             spliceProgress.updateBuffer(seconds: snapshot.seconds)
             let path = NetworkPathMonitor.shared.snapshot()
-            if path.generation != network.generation {
-                LiveDiagnostics.record("buffer.networkChanged", fields: ["player": diagnosticID, "satisfied": String(path.satisfied)])
-                // 无论切到新网络还是离线，立即作废旧链路上的准备任务，避免旧结果在取消竞态后落入 mailbox。
-                if let existing = preparation {
-                    existing.cancel()
-                    preparation = nil
-                    preparationRecovers = false
-                    preparationToken += 1
-                    await mailbox.invalidate(nextToken: preparationToken)
-                    if let discarded = await mailbox.take(), case .ready(let replacement) = discarded {
-                        replacement.source.cancel()
-                        sources.remove(replacement.source)
+            let pathChanged = path.generation != network.generation
+            // Optional work must yield immediately to a starving or broken source.
+            if let active = preparation {
+                var stopProbe = false
+                if let reserve = active.reserve {
+                    stopProbe = now >= active.deadline || snapshot.ended || brokenSource || refill != nil
+                        || !path.satisfied || path.constrained || isVideoOutputSuspended
+                        || now - (source.lastReceivedAt ?? source.startedAt) > 1
+                        || now - source.startedAt >= policy.renewalAge
+                    if now >= nextReserveCheck {
+                        nextReserveCheck = now + 0.2
+                        stopProbe = stopProbe || !reserve.canContinue(seconds: playableReserve(snapshot))
+                            || probeBudget.underPressure(at: now) || ProcessInfo.processInfo.isLowPowerModeEnabled
                     }
                 }
-                // The old socket is bound to the previous interface; renew now instead of waiting for it to time out.
+                if let expected = active.lines, active.request.isProbe, !stopProbe, now >= nextModeCheck {
+                    // Only poll while a probe is active. Toggling off, a quality change
+                    // or multi-watch resource pressure also cancels slow URL resolution.
+                    nextModeCheck = now + 1
+                    stopProbe = await smartLines(generation: generation) != expected
+                }
+                if pathChanged || stopProbe {
+                    active.task.cancel()
+                    preparation = nil
+                    preparationToken += 1
+                    await mailbox.invalidate(nextToken: preparationToken)
+                }
+            }
+            network = path
+            if pathChanged {
+                LiveDiagnostics.record("buffer.networkChanged", fields: ["player": diagnosticID, "satisfied": String(path.satisfied)])
+                linePolicy = LiveLinePolicy(now: now)
+                // The old socket is bound to the previous interface; renew immediately.
                 if path.satisfied {
                     policy.networkChanged()
                     networkRenewal = true
                 }
-                network = path
             }
             if snapshot.ended, !terminalObserved {
                 terminalObserved = true
@@ -1137,10 +1175,16 @@ final class FLVLivePlayer {
                 policy.stablePlayback()
                 stableSince = nil
             }
-            if let outcome = await mailbox.take() {
+            if let active = preparation, let outcome = await mailbox.take() {
                 preparation = nil
-                preparationRecovers = false
+                let probing = active.request.isProbe
                 switch outcome {
+                case .deferred:
+                    // No connection opened. Keep previous scores and recheck all
+                    // admission conditions before competing for the slot again.
+                    linePolicy.deferred(at: now)
+                case .assessed(let scores):
+                    linePolicy.assessed(scores, now: now)
                 case .ready(let replacement):
                     guard isCurrent(generation) else { replacement.source.cancel(); return }
                     let next = await replacement.source.buffer.snapshot()
@@ -1169,6 +1213,13 @@ final class FLVLivePlayer {
                             mode = "append"
                         }
                         let lead = next.firstTimestamp.flatMap { first in deliveredVideo.map { Int64(first) - Int64($0) } }
+                        guard await commitBufferedReplacement(replacement.selection, generation: generation,
+                                                              expectedLines: probing ? active.lines : nil) else {
+                            replacement.source.cancel()
+                            sources.remove(replacement.source)
+                            continue
+                        }
+                        if probing { replacement.source.promote() }
                         context = nextContext
                         source = replacement.source
                         spliceProgress.update(lastVideo: context.lastEnqueuedVideoTimestamp, base: context.timestampBase)
@@ -1181,11 +1232,14 @@ final class FLVLivePlayer {
                         snapshot = next
                         stableSince = now
                         policy.committed()
+                        let newLine = replacement.selection.stream.lineID(at: replacement.selection.lineIndex)
+                        if let previous = active.lines?.current, previous != newLine {
+                            linePolicy.switched(from: previous, now: now, recovering: active.recovers)
+                        }
                         lastDelivery = now
                         if let hold = refill {
                             refill = (hold.target, LiveJitterPolicy.refillStart(afterHandoff: hold.since, now: now))
                         }
-                        await commitBufferedReplacement(replacement.selection, generation: generation)
                         old.cancel()
                         sources.remove(old)
                         LiveDiagnostics.record("buffer.handoff", fields: ["player": diagnosticID,
@@ -1194,15 +1248,20 @@ final class FLVLivePlayer {
                     } else {
                         replacement.source.cancel()
                         sources.remove(replacement.source)
-                        policy.failed(at: now)
-                        lastError = next.error?.localizedDescription ?? "备用直播连接提前结束"
+                        if let id = active.request.target { linePolicy.failed(id, now: now) }
+                        if !probing {
+                            policy.failed(at: now)
+                            lastError = next.error?.localizedDescription ?? "备用直播连接提前结束"
+                        }
                     }
                 case .failed(let reason):
-                    lastError = reason
-                    // Offline failures, or ones started on a path that has since changed, keep the budget.
-                    if !network.satisfied || preparationNetwork != network.generation { policy.forgive() }
-                    else { policy.failed(at: now) }
-                    LiveDiagnostics.record("buffer.prepareFailed", fields: ["player": diagnosticID, "error": reason,
+                    if let id = active.request.target { linePolicy.failed(id, now: now) }
+                    if !probing {
+                        lastError = reason
+                        if !network.satisfied { policy.forgive() }
+                        else { policy.failed(at: now) }
+                    }
+                    LiveDiagnostics.record("buffer.prepareFailed", fields: ["player": diagnosticID, "error": probing ? "probe" : reason,
                         "online": String(network.satisfied)])
                 case .giveUp(let reason):
                     terminalFailure = reason
@@ -1223,89 +1282,74 @@ final class FLVLivePlayer {
             let pendingAudioSeconds = Double(context.pendingAudioCount) * (1024.0 / max(1, context.audioTimeline.sampleRate))
             let effectiveBufferedSeconds = snapshot.seconds + pendingAudioSeconds
             let healthy = refill == nil && effectiveBufferedSeconds >= LiveJitterPolicy.healthyRenewalSeconds
-            if preparation == nil, terminalFailure == nil, network.satisfied,
-               policy.begin(now: now, sourceAge: now - source.startedAt, ended: snapshot.ended,
-                            stalled: stalled || networkRenewal, healthy: healthy) {
+            if let refill { linePolicy.underrun(at: refill.since) }
+            if initialized, !snapshot.capacityLimited, let lastReceived {
+                linePolicy.observeSilence(since: lastReceived, now: now)
+                if let videoMS = snapshot.receivedVideoMS,
+                   linePolicy.observeDelivery(videoMS: videoMS, now: now) {
+                    probeBudget.reportPressure(at: now)
+                }
+            }
+            if initialized, now >= nextPressureReport, refill != nil || stalled || snapshot.ended {
+                probeBudget.reportPressure(at: now)
+                nextPressureReport = now + 1
+            }
+            if preparation == nil, terminalFailure == nil, network.satisfied {
+                let age = now - source.startedAt
+                let required = policy.begin(now: now, sourceAge: age, ended: snapshot.ended,
+                                            stalled: stalled || networkRenewal, healthy: healthy)
                 let recovering = snapshot.ended || stalled
-                // An expired ticket or a new interface says nothing about the CDN itself.
-                let expired = (snapshot.error as? LiveHTTPError)?.requiresFreshURL == true
-                let rotate = policy.attempts > 1 || (recovering && !expired && !networkRenewal)
-                // A dead source has no reserve worth protecting. A healthy one is replaced
-                // only by a source holding at least as much as it does now.
-                let minimumSeconds = recovering ? 0.5 : min(LiveTagBuffer.targetSeconds, max(1, effectiveBufferedSeconds))
-                let reason = networkRenewal ? "network" : snapshot.ended ? "ended" : silent ? "silent"
-                    : brokenSource ? "decode" : stalled ? "stalled" : "renewal"
-                preparationRecovers = recovering || networkRenewal
-                preparationNetwork = network.generation
-                preparationToken += 1
-                let expectedNetwork = preparationNetwork
-                let expectedToken = preparationToken
-                networkRenewal = false
-                LiveDiagnostics.record("buffer.prepare", fields: ["player": diagnosticID,
-                    "sourceAge": String(now - source.startedAt), "attempt": String(policy.attempts),
-                    "bufferSeconds": String(snapshot.seconds), "rotate": String(rotate), "reason": reason])
-                preparation = Task { [weak self] in
-                    guard let self else { return }
-                    var candidate: BufferedLiveSource?
-                    var published = false
-                    defer {
-                        if !published, let candidate {
-                            candidate.cancel()
-                            sources.remove(candidate)
-                        }
+                var request: LiveStreamRequest?
+                var lines: LiveLineSelection?
+                var reserve: LiveProbeReserve?
+                var deadline = TimeInterval.infinity
+                if required {
+                    // An expired ticket or a new interface says nothing about the CDN itself.
+                    let expired = (snapshot.error as? LiveHTTPError)?.requiresFreshURL == true
+                    let rotate = policy.attempts > 1 || (recovering && !expired && !networkRenewal)
+                    if rotate {
+                        lines = await smartLines(generation: generation)
+                        request = .rotate(target: lines.flatMap { linePolicy.recoveryTarget(in: $0, now: now) })
+                    } else {
+                        request = .renew
                     }
-                    do {
-                        let selection = try await self.prepareBufferedSelection(rotate: rotate, generation: generation)
-                        try Task.checkCancellation()
-                        guard self.isCurrent(generation), let url = URL(string: selection.url) else { throw CancellationError() }
-                        var freshRequest = URLRequest(url: url)
-                        freshRequest.timeoutInterval = 15
-                        selection.stream.headers?.forEach { freshRequest.setValue($1, forHTTPHeaderField: $0) }
-                        let fresh = BufferedLiveSource(request: freshRequest, diagnosticID: self.diagnosticID)
-                        candidate = fresh
-                        sources.insert(fresh)
-                        while self.isCurrent(generation) {
-                            let ready = await fresh.buffer.snapshot()
-                            if ready.ended { throw ready.error ?? LivePlayerError.network("备用直播连接提前结束") }
-                            let waited = ProcessInfo.processInfo.systemUptime - fresh.startedAt
-                            if ready.ready || ready.seconds >= minimumSeconds {
-                                // 主动健康换流若命中同源重叠（splice），多攒足 cut 之后的新缓冲再切，
-                                // 避免 3~4 秒重叠消费后可用缓冲瞬间跌到 0.5 秒贴近实时边缘。
-                                let progress = spliceProgress.snapshot()
-                                let overlapReady = recovering || waited >= 8
-                                    || LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
-                                        lastVideo: progress.lastVideo,
-                                        previousBase: progress.base,
-                                        replacementStart: ready.firstTimestamp,
-                                        replacementEnd: ready.lastTimestamp,
-                                        oldBufferSeconds: progress.bufferSeconds,
-                                        capacityLimited: ready.capacityLimited
-                                    )
-                                if overlapReady {
-                                    try Task.checkCancellation()
-                                    guard NetworkPathMonitor.shared.snapshot().generation == expectedNetwork else {
-                                        await mailbox.put(.failed("网络已切换"), token: expectedToken)
-                                        return
-                                    }
-                                    await mailbox.put(.ready(ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)), token: expectedToken)
-                                    published = true
-                                    return
-                                }
-                            }
-                            if waited > LiveHandoffPolicy.preparationTimeout {
-                                throw URLError(.timedOut)
-                            }
-                            // Readiness is measured in seconds of media; a coarse check costs nothing.
-                            try await Task.sleep(for: .milliseconds(100))
-                        }
-                    } catch {
-                        guard !Task.isCancelled, self.isCurrent(generation) else { return }
-                        if case .giveUp(let reason) = self.classify(error) {
-                            await mailbox.put(.giveUp(reason), token: expectedToken)
-                        } else {
-                            await mailbox.put(.failed(error.localizedDescription), token: expectedToken)
-                        }
+                } else if initialized, context.didStartClock, !context.clockNeedsResume,
+                          !recovering, !networkRenewal, policy.attempts == 0, refill == nil,
+                          !network.constrained, !isVideoOutputSuspended, !snapshot.capacityLimited,
+                          age + LiveLinePolicy.confirmationTimeout < policy.renewalAge,
+                          now - (lastReceived ?? source.startedAt) < 0.4,
+                          linePolicy.checkDue(now: now, expensive: network.expensive),
+                          !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                          let available = await smartLines(generation: generation) {
+                    let seconds = playableReserve(snapshot)
+                    let ids = linePolicy.probeTargets(in: available, now: now)
+                    if seconds >= LiveProbeReserve.minimumStart, !ids.isEmpty, !probeBudget.underPressure(at: now) {
+                        lines = available
+                        reserve = LiveProbeReserve(initial: seconds)
+                        deadline = now + 4 + Double(ids.count) * LiveLinePolicy.sampleTimeout + LiveLinePolicy.confirmationTimeout
+                        request = .probe(ids)
+                    } else {
+                        linePolicy.deferred(at: now)
                     }
+                }
+                if let request {
+                    let minimumSeconds = recovering ? 0.5 : min(LiveTagBuffer.targetSeconds, max(1, effectiveBufferedSeconds))
+                    let reason = request.isProbe ? "probe" : networkRenewal ? "network" : snapshot.ended ? "ended"
+                        : silent ? "silent" : brokenSource ? "decode" : stalled ? "stalled" : "renewal"
+                    LiveDiagnostics.record("buffer.prepare", fields: ["player": diagnosticID,
+                        "sourceAge": String(age), "attempt": String(policy.attempts),
+                        "bufferSeconds": String(snapshot.seconds), "reason": reason])
+                    preparationToken += 1
+                    let token = preparationToken
+                    let task = Task(priority: request.isProbe ? .utility : .userInitiated) { [weak self, source] in
+                        guard let self else { return }
+                        await self.prepareReplacement(request, active: source, minimumSeconds: minimumSeconds, recovering: recovering,
+                                                      progress: spliceProgress, generation: generation, network: path.generation,
+                                                      mailbox: mailbox, token: token, sources: sources)
+                    }
+                    preparation = Preparation(request: request, lines: lines, deadline: deadline, reserve: reserve,
+                                              recovers: recovering || networkRenewal, task: task)
+                    networkRenewal = false
                 }
             }
             if !initialized, LiveJitterPolicy.shouldStart(seconds: snapshot.seconds, ready: snapshot.ready, count: snapshot.count,
@@ -1518,7 +1562,7 @@ final class FLVLivePlayer {
             }
             if !initialized || refill != nil {
                 let desired: State = !network.satisfied ? .waitingForNetwork
-                    : preparationRecovers || (snapshot.ended && snapshot.count == 0) ? .reconnecting(attempt: max(1, policy.attempts))
+                    : preparation?.recovers == true || (snapshot.ended && snapshot.count == 0) ? .reconnecting(attempt: max(1, policy.attempts))
                     : .buffering
                 if desired != presented {
                     presented = desired
@@ -1547,20 +1591,106 @@ final class FLVLivePlayer {
     }
 
     @MainActor
-    private func prepareBufferedSelection(rotate: Bool, generation: UInt64) async throws -> PreparedPlaybackStream {
+    private func smartLines(generation: UInt64) -> LiveLineSelection? {
+        guard isCurrent(generation) else { return nil }
+        return onSmartLines?()
+    }
+
+    @MainActor
+    private func prepareBufferedSelection(_ request: LiveStreamRequest, generation: UInt64) async throws -> PreparedPlaybackStream {
         guard isCurrent(generation), let onPrepareStream else { throw CancellationError() }
-        let result = try await onPrepareStream(rotate)
+        let result = try await onPrepareStream(request)
         guard isCurrent(generation) else { throw CancellationError() }
         return result
     }
 
+    /// The accepted probe itself becomes the replacement. A second connection to
+    /// the same CDN could land on another server and lose the verified reserve.
+    private func prepareReplacement(_ request: LiveStreamRequest, active: BufferedLiveSource, minimumSeconds: Double, recovering: Bool,
+                                    progress: LiveSpliceProgress, generation: UInt64, network: UInt64,
+                                    mailbox: LiveReplacementMailbox, token: UInt64, sources: BufferedSourceRegistry) async {
+        if request.isProbe, !LiveLineProbeBudget.shared.acquire() {
+            await mailbox.put(.deferred, token: token)
+            return
+        }
+        defer { if request.isProbe { LiveLineProbeBudget.shared.release() } }
+        do {
+            let selection = try await prepareBufferedSelection(request, generation: generation)
+            try Task.checkCancellation()
+            func overlapReady(_ ready: LiveTagBuffer.Snapshot) -> Bool {
+                let current = progress.snapshot()
+                return LiveHandoffTimeline.isReplacementPlayableAfterOverlap(
+                    lastVideo: current.lastVideo, previousBase: current.base,
+                    replacementStart: ready.firstTimestamp, replacementEnd: ready.lastTimestamp,
+                    oldBufferSeconds: current.bufferSeconds, capacityLimited: !request.isProbe && ready.capacityLimited)
+            }
+            if request.isProbe {
+                guard !LiveLineProbeBudget.shared.underPressure(at: ProcessInfo.processInfo.systemUptime) else {
+                    await mailbox.put(.deferred, token: token)
+                    return
+                }
+                let evaluation = LiveLineAssessment(active: active, sources: sources, diagnosticID: diagnosticID)
+                let outcome = try await evaluation.evaluate(selection, overlapReady: overlapReady) {
+                    await self.smartLines(generation: generation) != nil
+                }
+                await mailbox.put(outcome, token: token)
+                return
+            }
+            guard let url = URL(string: selection.url) else { throw URLError(.badURL) }
+            var freshRequest = URLRequest(url: url)
+            freshRequest.timeoutInterval = 15
+            selection.stream.headers?.forEach { freshRequest.setValue($1, forHTTPHeaderField: $0) }
+            let fresh = BufferedLiveSource(request: freshRequest, diagnosticID: diagnosticID)
+            sources.insert(fresh)
+            var published = false
+            defer {
+                if !published {
+                    fresh.cancel()
+                    sources.remove(fresh)
+                }
+            }
+            while isCurrent(generation) {
+                let ready = await fresh.buffer.snapshot()
+                if ready.ended { throw ready.error ?? LivePlayerError.network("备用直播连接提前结束") }
+                let waited = ProcessInfo.processInfo.systemUptime - fresh.startedAt
+                let enough = ready.ready || ready.seconds >= minimumSeconds
+                if enough && (recovering || waited >= 8 || overlapReady(ready)) {
+                    try Task.checkCancellation()
+                    guard NetworkPathMonitor.shared.snapshot().generation == network else {
+                        throw CancellationError()
+                    }
+                    let result = ReadyLiveReplacement(source: fresh, selection: selection, minimumSeconds: minimumSeconds)
+                    await mailbox.put(.ready(result), token: token)
+                    published = true
+                    return
+                }
+                if waited > LiveHandoffPolicy.preparationTimeout { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch {
+            guard !Task.isCancelled, isCurrent(generation) else { return }
+            if !request.isProbe, case .giveUp(let reason) = classify(error) {
+                await mailbox.put(.giveUp(reason), token: token)
+            } else {
+                await mailbox.put(.failed(error.localizedDescription), token: token)
+            }
+        }
+    }
+
     @MainActor
-    private func commitBufferedReplacement(_ selection: PreparedPlaybackStream, generation: UInt64) {
-        guard isCurrent(generation) else { return }
+    private func commitBufferedReplacement(_ selection: PreparedPlaybackStream, generation: UInt64,
+                                           expectedLines: LiveLineSelection?) -> Bool {
+        guard isCurrent(generation) else { return false }
+        // Do not race a manual selection, disabling smart mode, or a quality change.
+        if let expectedLines {
+            guard onSmartLines?() == expectedLines,
+                  !LiveLineProbeBudget.shared.underPressure(at: ProcessInfo.processInfo.systemUptime) else { return false }
+        }
         onCommitStream?(selection)
         statsLock.lock()
         _isRenewingStream = false
         statsLock.unlock()
+        return true
     }
 
     @MainActor

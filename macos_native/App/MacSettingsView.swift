@@ -56,7 +56,9 @@ struct MacSettingsView: View {
             Button("清空", role: .destructive) { clearViewingData() }
         }
         .confirmationDialog("清空全部 \(library.follows.count) 个关注？此操作无法撤销。", isPresented: $clearFollows) {
-            Button("清空关注", role: .destructive) { library.clearFollows() }
+            Button("清空关注", role: .destructive) {
+                if !library.clearFollows() { privacyError = "未能清空关注，请重试。" }
+            }
         }
         .confirmationDialog("恢复全部设置为默认值？", isPresented: $showResetConfirm) {
             Button("恢复默认", role: .destructive) { settings.resetToDefaults() }
@@ -183,7 +185,9 @@ struct MacSettingsView: View {
                     ForEach([50, 100, 200, 500], id: \.self) { Text("\($0) 条").tag($0) }
                 }
                 .disabled(!settings.historyEnabled)
-                .onChange(of: settings.historyLimit) { _, limit in library.trimHistory(to: limit) }
+                .onChange(of: settings.historyLimit) { _, limit in
+                    if !library.trimHistory(to: limit) { privacyError = "未能更新本地观看记录，请重试。" }
+                }
                 Text("历史开关同时控制录像续播记录。清理也会删除本机分享临时文件，保留关注。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 10) {

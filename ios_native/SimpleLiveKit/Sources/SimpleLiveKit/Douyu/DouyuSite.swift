@@ -348,12 +348,22 @@ public struct DouyuSite: LiveSite {
     }
 
     public func playURL(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String]) async throws -> LivePlayURL {
+        try await resolveURL(detail: detail, quality: quality, lineIDs: lineIDs, probing: false)
+    }
+
+    public func probeURLs(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String]) async throws -> LivePlayURL {
+        try await resolveURL(detail: detail, quality: quality, lineIDs: lineIDs, probing: true)
+    }
+
+    private func resolveURL(detail: LiveRoomDetail, quality: LivePlayQuality, lineIDs: [String],
+                            probing: Bool) async throws -> LivePlayURL {
         guard let roomPayload = detail.payload as? DouyuRoomPayload,
               let qualityPayload = quality.payload as? DouyuQualityPayload
         else {
             throw LiveCoreError("斗鱼取流载荷缺失")
         }
         let requested = lineIDs.filter(qualityPayload.cdns.contains)
+        if probing && requested.isEmpty { throw CancellationError() }
         let cdns = requested.isEmpty ? qualityPayload.cdns : requested
 
         try Task.checkCancellation()
@@ -361,13 +371,13 @@ public struct DouyuSite: LiveSite {
         var lines = await resolveLines(cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
         try Task.checkCancellation()
         // 缓存的签名脚本可能已被斗鱼轮换，全部失败时重新拉一次脚本。
-        if lines.urls.isEmpty, signing.cachedScript {
+        if !probing, lines.urls.isEmpty, signing.cachedScript {
             signing = try await freshSignArgs(roomPayload, canonicalRoomID: detail.roomID, refreshScript: true)
             lines = await resolveLines(cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
             try Task.checkCancellation()
         }
         // 指定线路本身坏了时，退回全部线路，让调用方换到能用的那条。
-        if lines.urls.isEmpty, cdns.count < qualityPayload.cdns.count {
+        if !probing, lines.urls.isEmpty, cdns.count < qualityPayload.cdns.count {
             signing = try await freshSignArgs(roomPayload, canonicalRoomID: detail.roomID)
             lines = await resolveLines(qualityPayload.cdns, roomID: detail.roomID, signArgs: signing.args, rate: qualityPayload.rate)
             try Task.checkCancellation()

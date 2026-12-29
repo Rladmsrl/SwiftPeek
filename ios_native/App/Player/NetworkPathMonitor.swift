@@ -7,6 +7,8 @@ import SimpleLiveKit
 struct NetworkPathState: Equatable {
     struct Snapshot: Equatable {
         var satisfied = true
+        var expensive = false
+        var constrained = false
         /// Advances when connectivity returns or the active interface changes.
         var generation: UInt64 = 0
     }
@@ -14,9 +16,11 @@ struct NetworkPathState: Equatable {
     private var interfaces: [String]?
 
     /// Returns true when the generation advanced.
-    mutating func update(satisfied: Bool, interfaces next: [String]) -> Bool {
+    mutating func update(satisfied: Bool, interfaces next: [String], expensive: Bool = false, constrained: Bool = false) -> Bool {
         defer {
             snapshot.satisfied = satisfied
+            snapshot.expensive = expensive
+            snapshot.constrained = constrained
             interfaces = next
         }
         guard let interfaces else { return false }
@@ -50,7 +54,8 @@ final class NetworkPathMonitor: @unchecked Sendable {
         let satisfied = path.status == .satisfied
         let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name)
         lock.lock()
-        let changed = state.update(satisfied: satisfied, interfaces: interfaces)
+        let changed = state.update(satisfied: satisfied, interfaces: interfaces,
+                                   expensive: path.isExpensive, constrained: path.isConstrained)
         let generation = state.snapshot.generation
         lock.unlock()
         if changed {

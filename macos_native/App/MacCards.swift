@@ -69,6 +69,8 @@ struct MacRoomGrid: View {
     let rooms: [LiveRoomItem]
     let phase: LoadPhase
     var isLoadingMore = false
+    let canLoadMore: Bool
+    let loadNextPage: @MainActor () async -> Void
     let open: (String) -> Void
     var openReplays: ((String) -> Void)?
     let retry: () -> Void
@@ -76,7 +78,7 @@ struct MacRoomGrid: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            PhaseStateView(phase: phase, isEmpty: rooms.isEmpty, emptyText: "暂无直播间", retry: retry)
+            PhaseStateView(phase: phase, isEmpty: rooms.isEmpty && !canLoadMore, emptyText: "暂无直播间", retry: retry)
             LazyVGrid(columns: MacDesign.columns, spacing: 28) {
                 ForEach(rooms) { room in
                     MacRoomCard(room: room) { open(room.roomID) }
@@ -92,9 +94,7 @@ struct MacRoomGrid: View {
                         .task { await loadMore?(room) }
                 }
             }
-            if isLoadingMore {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 4)
-            }
+            PageFooter(loading: isLoadingMore, canLoadMore: canLoadMore, load: loadNextPage)
         }
     }
 }

@@ -694,6 +694,24 @@ struct LiveDanmakuLayer: View {
 
 // MARK: - 状态视图
 
+/// A page can be entirely filtered or duplicated. In that case no new
+/// card appears to trigger the next automatic request.
+struct PageFooter: View {
+    let loading: Bool
+    let canLoadMore: Bool
+    let load: @MainActor () async -> Void
+
+    var body: some View {
+        if loading {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+        } else if canLoadMore {
+            Button("继续加载") { Task { await load() } }
+                .buttonStyle(.bordered).controlSize(.small)
+                .frame(maxWidth: .infinity)
+        }
+    }
+}
+
 /// 统一的加载 / 失败 / 空态。失败一定给出可重试入口和真实错误文案。
 struct PhaseStateView: View {
     let phase: LoadPhase

@@ -17,12 +17,13 @@ struct ReplayRoute: Hashable, Codable {
 @MainActor
 @Observable
 private final class ReplayProgressEntryBox {
-    var entry: ReplayProgressStore.Entry?
-    init(_ entry: ReplayProgressStore.Entry? = nil) { self.entry = entry }
+    var entry: ReplayProgressStore.Entry
+    init(_ entry: ReplayProgressStore.Entry) { self.entry = entry }
 }
 
 /// 记住每段录像看到哪里，下次打开接着看。只存最近 300 段。
 @MainActor
+@Observable
 final class ReplayProgressStore {
     static let shared = ReplayProgressStore()
 
@@ -34,68 +35,57 @@ final class ReplayProgressStore {
 
     private static let storageKey = "replay.progress.v1"
     private static let limit = 300
-    private var storage: [String: Entry] = [:]
+    // Only persisted records own observation boxes. Reading a thumbnail never
+    // allocates one. Membership changes and individual time updates both notify.
     private var boxes: [String: ReplayProgressEntryBox] = [:]
     private let defaults: UserDefaults
 
-    var entries: [String: Entry] { storage }
+    var entries: [String: Entry] { boxes.mapValues(\.entry) }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let raw = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([String: Entry].self, from: raw) {
-            storage = decoded
+            for (id, entry) in decoded.sorted(by: { $0.value.updatedAt > $1.value.updatedAt }).prefix(Self.limit) {
+                boxes[id] = ReplayProgressEntryBox(entry)
+            }
         }
     }
 
-    private func box(for hashID: String) -> ReplayProgressEntryBox {
-        if let existing = boxes[hashID] { return existing }
-        let created = ReplayProgressEntryBox(storage[hashID])
-        boxes[hashID] = created
-        return created
-    }
-
     func clear() {
-        storage.removeAll()
-        for entryBox in boxes.values { entryBox.entry = nil }
+        boxes.removeAll()
         defaults.removeObject(forKey: Self.storageKey)
     }
 
-    /// 可续播的位置。开头或已看完的不算。
     func resumePosition(for hashID: String) -> TimeInterval? {
-        box(for: hashID).entry?.position
+        boxes[hashID]?.entry.position
     }
 
     func fraction(for hashID: String) -> Double? {
-        guard let entry = box(for: hashID).entry, entry.duration > 0 else { return nil }
+        guard let entry = boxes[hashID]?.entry, entry.duration > 0 else { return nil }
         return min(1, entry.position / entry.duration)
     }
 
     func record(hashID: String, position: TimeInterval, duration: TimeInterval) {
-        guard duration > 0, position.isFinite else { return }
+        guard duration.isFinite, duration > 0, position.isFinite else { return }
         if position < 15 || position > duration - 30 {
-            guard storage[hashID] != nil else { return }
-            storage[hashID] = nil
-            boxes[hashID]?.entry = nil
+            guard boxes[hashID] != nil else { return }
+            boxes[hashID] = nil
         } else {
-            if let existing = storage[hashID],
-               Int(existing.position) == Int(position),
-               Int(existing.duration) == Int(duration) {
-                return
-            }
             let updated = Entry(position: position, duration: duration, updatedAt: Date())
-            storage[hashID] = updated
-            boxes[hashID]?.entry = updated
-        }
-        if storage.count > Self.limit {
-            let stale = storage.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(storage.count - Self.limit)
-            for (key, _) in stale {
-                storage[key] = nil
-                boxes[key]?.entry = nil
-                boxes.removeValue(forKey: key)
+            if let box = boxes[hashID] {
+                guard box.entry.position.rounded(.down) != position.rounded(.down)
+                        || box.entry.duration.rounded(.down) != duration.rounded(.down) else { return }
+                box.entry = updated
+            } else {
+                if boxes.count >= Self.limit,
+                   let oldest = boxes.min(by: { $0.value.entry.updatedAt < $1.value.entry.updatedAt }) {
+                    boxes[oldest.key] = nil
+                }
+                boxes[hashID] = ReplayProgressEntryBox(updated)
             }
         }
-        if let raw = try? JSONEncoder().encode(storage) {
+        if let raw = try? JSONEncoder().encode(entries) {
             defaults.set(raw, forKey: Self.storageKey)
         }
     }
@@ -123,7 +113,12 @@ final class ReplayListStore {
         self.service = service
     }
 
+    // A cancelled previous request can still be unwinding in .loading when the
+    // view reappears. Its generation must not replace the new response.
+    var needsInitialRefresh: Bool { shows.isEmpty && (phase == .idle || phase == .loading) }
+
     func refresh() async {
+        guard !Task.isCancelled else { return }
         generation += 1
         loadMoreTask?.cancel()
         loadMoreTask = nil
@@ -137,7 +132,7 @@ final class ReplayListStore {
             self.author = author
             let result = try await service.replays(upID: author.upID, page: 1)
             guard token == generation else { return }
-            shows = result.shows
+            shows = result.shows.deduplicatedByID()
             page = 1
             hasMore = result.hasMore
             phase = .loaded
@@ -155,8 +150,15 @@ final class ReplayListStore {
     }
 
     func loadMoreIfNeeded(current show: DouyuReplayShow) async {
-        guard hasMore, !isLoadingMore, phase == .loaded, let author,
-              let index = shows.firstIndex(of: show), index >= shows.count - 3 else { return }
+        guard canLoadMore, !isLoadingMore, let index = shows.firstIndex(of: show),
+              index >= shows.count - 3 else { return }
+        await loadNextPage()
+    }
+
+    var canLoadMore: Bool { phase == .loaded && hasMore }
+
+    func loadNextPage() async {
+        guard canLoadMore, !isLoadingMore, let author else { return }
         isLoadingMore = true
         let token = generation
         let nextPage = page + 1
@@ -172,8 +174,7 @@ final class ReplayListStore {
                 let result = try await self.service.replays(upID: author.upID, page: nextPage)
                 guard token == self.generation, !Task.isCancelled else { return }
                 self.page = nextPage
-                let existing = Set(self.shows.map(\.showID))
-                self.shows.append(contentsOf: result.shows.filter { !existing.contains($0.showID) })
+                self.shows.append(contentsOf: result.shows.deduplicatedByID(excluding: self.shows))
                 self.hasMore = result.hasMore
             } catch {
                 // 瞬时错误或取消不锁死 hasMore
@@ -215,12 +216,15 @@ final class ReplaySession {
     private var generation = 0
     private var operation: Task<Void, Never>?
     private var extrasTasks: [Task<Void, Never>] = []
+    private let progress: ReplayProgressStore
+    private var requestedStart: TimeInterval?
     private var recoveries = 0
     private var lastSaved = Date.distantPast
     private var closed = false
 
-    init(service: DouyuReplayService = DouyuReplayService()) {
+    init(service: DouyuReplayService = DouyuReplayService(), progress: ReplayProgressStore? = nil) {
         self.service = service
+        self.progress = progress ?? .shared
         player.onTick = { [weak self] time in self?.tick(time) }
         player.onSeek = { [weak self] time in
             self?.feed?.reset(at: time)
@@ -276,14 +280,15 @@ final class ReplaySession {
         cancelExtras()
         feed?.stop()
         heat.stop()
+        player.unload()
         self.hashID = hashID
+        requestedStart = start
         detail = nil
         chapters = []
         currentChapter = nil
         qualities = []
         recoveries = 0
         phase = .loading
-        player.pause()
 
         if !segments.contains(where: { $0.hashID == hashID }) { segments = [] }
         let service = self.service
@@ -321,7 +326,7 @@ final class ReplaySession {
             return
         }
         let savedPosition = settings?.historyEnabled == true
-            ? ReplayProgressStore.shared.resumePosition(for: source.detail.hashID) : nil
+            ? progress.resumePosition(for: source.detail.hashID) : nil
         let position = start ?? savedPosition ?? 0
         player.load(url: url, at: position, autoplay: autoplay)
         feed?.reset(at: position)
@@ -380,6 +385,7 @@ final class ReplaySession {
     func chooseQuality(_ index: Int) {
         guard qualities.indices.contains(index), index != selectedQualityIndex,
               let url = URL(string: qualities[index].url) else { return }
+        operation?.cancel() // An older automatic recovery must not undo the user's choice.
         selectedQualityIndex = index
         player.load(url: url, at: player.displayTime, autoplay: player.isPlaying || player.state == .loading)
     }
@@ -410,8 +416,8 @@ final class ReplaySession {
     /// 用户点「重试」：重新抓页面、取流，从当前位置继续
     func retry() {
         guard let hashID else { return }
-        let position = player.displayTime
-        open(hashID: hashID, start: position > 1 ? position : nil)
+        let position = phase == .loaded ? player.displayTime : requestedStart
+        open(hashID: hashID, start: position)
     }
 
     private func playbackEnded() {
@@ -420,6 +426,7 @@ final class ReplaySession {
     }
 
     private func tick(_ time: TimeInterval) {
+        guard phase == .loaded else { return }
         feed?.update(time: time)
         updateCurrentChapter(for: time)
         if player.state == .playing { recoveries = 0 }
@@ -428,10 +435,11 @@ final class ReplaySession {
 
     private func saveProgress(force: Bool) {
         guard settings?.historyEnabled == true else { return }
-        guard let hashID, duration > 0, player.state != .loading, player.state != .idle else { return }
+        guard phase == .loaded, let hashID = detail?.hashID, duration > 0,
+              player.state != .loading, player.state != .idle else { return }
         guard force || Date().timeIntervalSince(lastSaved) > 5 else { return }
         lastSaved = Date()
-        ReplayProgressStore.shared.record(hashID: hashID, position: player.displayTime, duration: duration)
+        progress.record(hashID: hashID, position: player.displayTime, duration: duration)
     }
 
     private func isCurrent(_ token: Int) -> Bool { !closed && token == generation && !Task.isCancelled }

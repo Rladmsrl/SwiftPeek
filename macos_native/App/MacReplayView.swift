@@ -569,7 +569,7 @@ struct MacReplayView: View {
                 }
                 sectionTitle("全部录像", trailing: list?.author.map { $0.name } ?? "")
                 if let list {
-                    if list.shows.isEmpty {
+                    if list.shows.isEmpty && !list.canLoadMore {
                         PhaseStateView(phase: list.phase, isEmpty: true, emptyText: "暂无录像") { Task { await list.refresh() } }
                             .controlSize(.small)
                     }
@@ -580,7 +580,7 @@ struct MacReplayView: View {
                             .buttonStyle(.plain)
                             .task { await list.loadMoreIfNeeded(current: show) }
                     }
-                    if list.isLoadingMore { ProgressView().controlSize(.small).frame(maxWidth: .infinity) }
+                    PageFooter(loading: list.isLoadingMore, canLoadMore: list.canLoadMore, load: list.loadNextPage)
                 } else if session.phase == .loading {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 30)
                 } else {
